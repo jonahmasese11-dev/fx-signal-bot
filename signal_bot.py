@@ -16,7 +16,7 @@ import os, json, datetime as dt
 import requests
 import numpy as np
 import pandas as pd
-import yfinance as yf
+import tv
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-1002390188490")
@@ -28,27 +28,35 @@ MIN_CONFLUENCE = 3        # strategies that must agree
 COOLDOWN_BARS = 6         # no repeat same-direction signal on a pair/timeframe within this many candles
 NEWS_BLOCK_MIN = 30       # minutes before/after high-impact news to stay quiet
 
-SYMBOLS = {"XAUUSD": "GC=F", "BTCUSD": "BTC-USD", "EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X",
-           "USDJPY": "USDJPY=X", "USDCHF": "USDCHF=X", "AUDUSD": "AUDUSD=X",
-           "USDCAD": "USDCAD=X", "NZDUSD": "NZDUSD=X"}
+SYMBOLS = {"XAUUSD": "OANDA:XAUUSD", "BTCUSD": "BITSTAMP:BTCUSD", "EURUSD": "OANDA:EURUSD",
+           "GBPUSD": "OANDA:GBPUSD", "USDJPY": "OANDA:USDJPY", "USDCHF": "OANDA:USDCHF",
+           "AUDUSD": "OANDA:AUDUSD", "USDCAD": "OANDA:USDCAD", "NZDUSD": "OANDA:NZDUSD"}
 CURRENCIES = {"XAUUSD": ["USD"], "BTCUSD": ["USD"], "EURUSD": ["EUR", "USD"], "GBPUSD": ["GBP", "USD"],
               "USDJPY": ["USD", "JPY"], "USDCHF": ["USD", "CHF"], "AUDUSD": ["AUD", "USD"],
               "USDCAD": ["USD", "CAD"], "NZDUSD": ["NZD", "USD"]}
-TIMEFRAMES = {"30M": ("30m", "30d", None, 30), "1H": ("60m", "60d", None, 60),
-              "4H": ("60m", "180d", "4h", 240), "1D": ("1d", "2y", None, 1440)}
+# Day-trading timeframes, each confirmed by the next higher timeframe's trend
+TIMEFRAMES = {"30M": 30, "1H": 60, "4H": 240}
+HIGHER = {"30M": "4H", "1H": "4H", "4H": "1D"}
+TF_MIN = {"30M": 30, "1H": 60, "4H": 240, "1D": 1440}
 
 
 # ---------------------------------------------------------------- data
-def fetch(ticker, interval, period, resample):
-    df = yf.download(ticker, interval=interval, period=period, progress=False, auto_adjust=False)
+def fetch(symbol, tf):
+    """TradingView candles. Returns (closed candles, live price, market_open)."""
+    df = tv.get_bars(symbol, tf, 400)
     if df.empty:
-        return df
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    if resample:
-        df = df.resample(resample).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    return df.iloc[:-1]  # closed candles only
+        return df, None, False
+    now = pd.Timestamp.now(tz="UTC")
+    step = pd.Timedelta(minutes=TF_MIN[tf])
+    live = float(df.Close.iloc[-1])
+    if df.index[-1] + step > now:          # last candle still forming
+        closed = df.iloc[:-1]
+    else:
+        closed = df
+    # market is open if the newest data is recent
+    market_open = (now - df.index[-1]) < step + pd.Timedelta(minutes=15)
+    fresh = (now - (closed.index[-1] + step)) < pd.Timedelta(minutes=TF_MIN[tf] + 10) if len(closed) else False
+    return closed, live, market_open and fresh
 
 
 def add_indicators(df):
@@ -323,7 +331,7 @@ def fmt(pair, tf, s):
     em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
     conf = "\n".join(f"  \u2022 {a}" for a in s["agree"])
     return (f"{em} {pair} {s['side']} ({tf})\n\n"
-            f"Entry: {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
+            f"Entry (live): {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
             f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
             f"Confluence {s['score']}/{len(STRATEGIES)}:\n{conf}\n\n"
             "Not financial advice. Risk no more than 1-2% per trade.")
@@ -332,43 +340,76 @@ def fmt(pair, tf, s):
 def send(text):
     if DRY or not TOKEN:
         print("DRY:", text.replace("\n", " | "))
-        return True
+        return -1
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
                       data={"chat_id": CHAT_ID, "text": text}, timeout=15)
     if not r.ok:
         print("Telegram error:", r.text)
-    return r.ok
+        return None
+    return r.json()["result"]["message_id"]
+
+
+def htf_bias(symbol, tf, cache):
+    h = HIGHER[tf]
+    if h not in cache:
+        d = tv.get_bars(symbol, h, 300)
+        cache[h] = add_indicators(d) if not d.empty else d
+    d = cache[h]
+    if d.empty or len(d) < 210:
+        return 0
+    x = d.iloc[-1]
+    if x.Close > x.ema50 > x.ema200 or (x.Close > x.ema200 and x.ema50 > x.ema200):
+        return 1
+    if x.Close < x.ema50 < x.ema200 or (x.Close < x.ema200 and x.ema50 < x.ema200):
+        return -1
+    return 0
 
 
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
     news = load_news()
     sent = 0
-    for pair, tk in SYMBOLS.items():
+    for pair, sym in SYMBOLS.items():
         blocked = news_block(pair, news)
         if blocked:
             print(pair, "skipped for news:", blocked)
             continue
-        for tf, (interval, period, resample, _) in TIMEFRAMES.items():
+        cache = {}
+        for tf in TIMEFRAMES:
             try:
-                df = fetch(tk, interval, period, resample)
-                s = evaluate(add_indicators(df), tf) if not df.empty else None
+                df, live, ok = fetch(sym, tf)
+                if not ok:
+                    print(pair, tf, "market closed or stale data, skipped")
+                    break
+                s = evaluate(add_indicators(df), tf)
+                if not s:
+                    continue
+                bias = htf_bias(sym, tf, cache)
             except Exception as e:
                 print(pair, tf, "error", e)
                 continue
-            if not s:
+            k = 1 if s["side"] == "BUY" else -1
+            if bias != k:
+                print(pair, tf, s["side"], "rejected: higher timeframe disagrees")
                 continue
+            # re-anchor to the live price; skip if price already ran to TP1 or through the stop
+            if (live - s["sl"]) * k <= 0 or (live - s["tp1"]) * k >= 0:
+                print(pair, tf, "rejected: live price already past stop/TP1")
+                continue
+            risk = abs(live - s["sl"])
+            s.update(entry=live, tp1=live + k * risk, tp2=live + 2 * k * risk, tp3=live + 3 * k * risk)
+            s["agree"] = s["agree"] + [f"{HIGHER[tf]} trend"]
             key = f"{pair}_{tf}"
             prev = state.get(key)
             if isinstance(prev, dict):
                 if prev.get("candle") == s["candle"]:
                     continue
-                if prev.get("side") == s["side"] and prev.get("time") and \
-                        (pd.Timestamp(s["candle"]) - pd.Timestamp(prev["time"])).total_seconds() < \
-                        COOLDOWN_BARS * TIMEFRAMES[tf][3] * 60:
+                if prev.get("side") == s["side"] and \
+                        (pd.Timestamp(s["candle"]) - pd.Timestamp(prev["time"])).total_seconds() < COOLDOWN_BARS * TIMEFRAMES[tf] * 60:
                     continue
-            if send(fmt(pair, tf, s)):
-                state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"]}
+            mid = send(fmt(pair, tf, s))
+            if mid:
+                state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"], "msg": mid}
                 sent += 1
                 print("sent", pair, tf, s["side"], s["agree"])
     json.dump(state, open(STATE_FILE, "w"))
