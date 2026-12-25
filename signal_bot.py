@@ -1,71 +1,379 @@
-"""One-shot scan, run every 5 minutes by GitHub Actions. Posts new signals to Telegram."""
-import os, sys, json, requests
+"""
+Multi-strategy forex signal bot (run every 5 minutes by GitHub Actions).
+
+Each closed candle is checked by 12 strategies. Each one votes BUY (+1), SELL (-1) or nothing.
+A signal is posted only when:
+  * at least MIN_CONFLUENCE strategies agree,
+  * the higher-level trend (EMA 200) agrees,
+  * no high-impact news for the pair's currencies is within NEWS_BLOCK_MIN minutes.
+
+Strategies: Trend, Indicators (EMA cross/RSI/MACD), Support & Resistance, Breakout & Retest,
+Liquidity Sweep Reversal, Fair Value Gap, Order Block, SMC structure (BOS/CHoCH), CRT,
+Price Action (engulfing/pin bar), Chart Patterns (double top/bottom), ICT (premium/discount + killzone).
+Fundamentals: ForexFactory high-impact calendar used as a news filter.
+"""
+import os, json, datetime as dt
+import requests
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-1002390188490")
+DRY = bool(os.environ.get("DRY"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "sent_signals.json")
-API = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+
+MIN_CONFLUENCE = 3        # strategies that must agree
+COOLDOWN_BARS = 6         # no repeat same-direction signal on a pair/timeframe within this many candles
+NEWS_BLOCK_MIN = 30       # minutes before/after high-impact news to stay quiet
 
 SYMBOLS = {"XAUUSD": "GC=F", "BTCUSD": "BTC-USD", "EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X",
            "USDJPY": "USDJPY=X", "USDCHF": "USDCHF=X", "AUDUSD": "AUDUSD=X",
            "USDCAD": "USDCAD=X", "NZDUSD": "NZDUSD=X"}
-TIMEFRAMES = {"30M": ("30m", "30d", None), "1H": ("60m", "60d", None),
-              "4H": ("60m", "180d", "4h"), "1D": ("1d", "2y", None)}
+CURRENCIES = {"XAUUSD": ["USD"], "BTCUSD": ["USD"], "EURUSD": ["EUR", "USD"], "GBPUSD": ["GBP", "USD"],
+              "USDJPY": ["USD", "JPY"], "USDCHF": ["USD", "CHF"], "AUDUSD": ["AUD", "USD"],
+              "USDCAD": ["USD", "CAD"], "NZDUSD": ["NZD", "USD"]}
+TIMEFRAMES = {"30M": ("30m", "30d", None, 30), "1H": ("60m", "60d", None, 60),
+              "4H": ("60m", "180d", "4h", 240), "1D": ("1d", "2y", None, 1440)}
 
-def fetch(t, i, p, r):
-    df = yf.download(t, interval=i, period=p, progress=False, auto_adjust=False)
-    if df.empty: return df
-    if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
+
+# ---------------------------------------------------------------- data
+def fetch(ticker, interval, period, resample):
+    df = yf.download(ticker, interval=interval, period=period, progress=False, auto_adjust=False)
+    if df.empty:
+        return df
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
-    if r: df = df.resample(r).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    return df.iloc[:-1]
+    if resample:
+        df = df.resample(resample).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    return df.iloc[:-1]  # closed candles only
 
-def ind(df):
-    c = df["Close"]
-    df["f"] = c.ewm(span=9, adjust=False).mean(); df["s"] = c.ewm(span=21, adjust=False).mean()
-    df["t"] = c.ewm(span=200, adjust=False).mean()
-    d = c.diff(); g = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    l = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean(); df["rsi"] = 100 - 100/(1 + g/l)
+
+def add_indicators(df):
+    c = df.Close
+    df["ema9"] = c.ewm(span=9, adjust=False).mean()
+    df["ema21"] = c.ewm(span=21, adjust=False).mean()
+    df["ema50"] = c.ewm(span=50, adjust=False).mean()
+    df["ema200"] = c.ewm(span=200, adjust=False).mean()
+    d = c.diff()
+    g = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    l = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    df["rsi"] = 100 - 100 / (1 + g / l)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    df["macd"], df["macd_sig"] = macd, macd.ewm(span=9, adjust=False).mean()
     pc = c.shift()
     tr = pd.concat([df.High - df.Low, (df.High - pc).abs(), (df.Low - pc).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     return df
 
-def signal(df):
-    if len(df) < 210: return None
-    p, l = df.iloc[-2], df.iloc[-1]
-    if p.f <= p.s and l.f > l.s and l.Close > l.t and 50 < l.rsi < 70: side = "BUY"
-    elif p.f >= p.s and l.f < l.s and l.Close < l.t and 30 < l.rsi < 50: side = "SELL"
-    else: return None
-    e = float(l.Close); r = 1.5*float(l.atr); k = 1 if side == "BUY" else -1
-    return dict(side=side, entry=e, sl=e-k*r, tp1=e+k*r, tp2=e+2*k*r, rsi=float(l.rsi), candle=str(df.index[-1]))
 
-def dec(p): return 3 if "JPY" in p else 2 if p in ("XAUUSD", "BTCUSD") else 5
+def swings(df, k=2):
+    """Confirmed fractal swing highs/lows: list of (index position, price)."""
+    h, l = df.High.values, df.Low.values
+    highs, lows = [], []
+    for i in range(k, len(df) - k):
+        if h[i] == max(h[i - k:i + k + 1]):
+            highs.append((i, h[i]))
+        if l[i] == min(l[i - k:i + k + 1]):
+            lows.append((i, l[i]))
+    return highs, lows
+
+
+# ---------------------------------------------------------------- strategies (each returns +1, -1 or 0)
+def s_trend(df, ctx):
+    x = df.iloc[-1]
+    if x.Close > x.ema50 > x.ema200:
+        return 1
+    if x.Close < x.ema50 < x.ema200:
+        return -1
+    return 0
+
+
+def s_indicators(df, ctx):
+    last3 = df.iloc[-4:]
+    up = any(last3.ema9.iloc[i - 1] <= last3.ema21.iloc[i - 1] and last3.ema9.iloc[i] > last3.ema21.iloc[i] for i in range(1, 4))
+    dn = any(last3.ema9.iloc[i - 1] >= last3.ema21.iloc[i - 1] and last3.ema9.iloc[i] < last3.ema21.iloc[i] for i in range(1, 4))
+    x = df.iloc[-1]
+    if up and 50 < x.rsi < 70 and x.macd > x.macd_sig:
+        return 1
+    if dn and 30 < x.rsi < 50 and x.macd < x.macd_sig:
+        return -1
+    return 0
+
+
+def s_support_resistance(df, ctx):
+    x, atr = df.iloc[-1], df.atr.iloc[-1]
+    sup = [p for _, p in ctx["lows"][-8:-1]]
+    res = [p for _, p in ctx["highs"][-8:-1]]
+    if any(abs(x.Low - s) < 0.3 * atr and x.Close > s and x.Close > x.Open for s in sup):
+        return 1
+    if any(abs(x.High - r) < 0.3 * atr and x.Close < r and x.Close < x.Open for r in res):
+        return -1
+    return 0
+
+
+def s_breakout_retest(df, ctx):
+    x, atr = df.iloc[-1], df.atr.iloc[-1]
+    n = len(df)
+    for i, lvl in ctx["highs"][-6:]:
+        broke = (df.Close.iloc[i + 1:n - 1] > lvl + 0.1 * atr).any()
+        if broke and x.Low <= lvl + 0.3 * atr and x.Close > lvl:
+            return 1
+    for i, lvl in ctx["lows"][-6:]:
+        broke = (df.Close.iloc[i + 1:n - 1] < lvl - 0.1 * atr).any()
+        if broke and x.High >= lvl - 0.3 * atr and x.Close < lvl:
+            return -1
+    return 0
+
+
+def s_liquidity_sweep(df, ctx):
+    x = df.iloc[-1]
+    if ctx["lows"]:
+        sl = ctx["lows"][-1][1]
+        if x.Low < sl and x.Close > sl and x.Close > x.Open:
+            return 1
+    if ctx["highs"]:
+        sh = ctx["highs"][-1][1]
+        if x.High > sh and x.Close < sh and x.Close < x.Open:
+            return -1
+    return 0
+
+
+def s_fair_value_gap(df, ctx):
+    x = df.iloc[-1]
+    h, l = df.High.values, df.Low.values
+    n = len(df)
+    for i in range(n - 12, n - 2):
+        if l[i] > h[i - 2]:  # bullish FVG between candle i-2 high and candle i low
+            top, bot = l[i], h[i - 2]
+            if x.Low <= top and x.Close > bot and x.Close > x.Open:
+                return 1
+        if h[i] < l[i - 2]:  # bearish FVG
+            top, bot = l[i - 2], h[i]
+            if x.High >= bot and x.Close < top and x.Close < x.Open:
+                return -1
+    return 0
+
+
+def s_order_block(df, ctx):
+    x, n = df.iloc[-1], len(df)
+    o, c, h, l, atr = df.Open.values, df.Close.values, df.High.values, df.Low.values, df.atr.values
+    for i in range(n - 25, n - 3):
+        # bullish OB: last bearish candle before a 2-candle impulse > 1.5 ATR up
+        if c[i] < o[i] and c[i + 2] - o[i + 1] > 1.5 * atr[i]:
+            if l[i] <= x.Low <= h[i] and x.Close > l[i] and x.Close > x.Open:
+                return 1
+        if c[i] > o[i] and o[i + 1] - c[i + 2] > 1.5 * atr[i]:
+            if l[i] <= x.High <= h[i] and x.Close < h[i] and x.Close < x.Open:
+                return -1
+    return 0
+
+
+def s_smc_structure(df, ctx):
+    """Break of structure / change of character on the last two candles."""
+    if not ctx["highs"] or not ctx["lows"]:
+        return 0
+    sh, sl = ctx["highs"][-1][1], ctx["lows"][-1][1]
+    p, x = df.iloc[-2], df.iloc[-1]
+    if p.Close <= sh < x.Close:
+        return 1
+    if p.Close >= sl > x.Close:
+        return -1
+    return 0
+
+
+def s_crt(df, ctx):
+    """Candle Range Theory: sweep of previous candle's range then close back inside."""
+    p, x = df.iloc[-2], df.iloc[-1]
+    if x.Low < p.Low and p.Low < x.Close < p.High:
+        return 1
+    if x.High > p.High and p.Low < x.Close < p.High:
+        return -1
+    return 0
+
+
+def s_price_action(df, ctx):
+    p, x = df.iloc[-2], df.iloc[-1]
+    body, rng = abs(x.Close - x.Open), x.High - x.Low
+    if rng == 0:
+        return 0
+    lower_wick = min(x.Open, x.Close) - x.Low
+    upper_wick = x.High - max(x.Open, x.Close)
+    bull_engulf = p.Close < p.Open and x.Close > x.Open and x.Close >= p.Open and x.Open <= p.Close
+    bear_engulf = p.Close > p.Open and x.Close < x.Open and x.Close <= p.Open and x.Open >= p.Close
+    if bull_engulf or (lower_wick > 2 * body and lower_wick > 0.6 * rng):
+        return 1
+    if bear_engulf or (upper_wick > 2 * body and upper_wick > 0.6 * rng):
+        return -1
+    return 0
+
+
+def s_chart_patterns(df, ctx):
+    """Double bottom / double top with neckline break."""
+    x, atr = df.iloc[-1], df.atr.iloc[-1]
+    lows, highs = ctx["lows"][-4:], ctx["highs"][-4:]
+    if len(lows) >= 2:
+        (i1, a), (i2, b) = lows[-2], lows[-1]
+        between = [p for j, p in ctx["highs"] if i1 < j < i2]
+        if abs(a - b) < 0.5 * atr and between and x.Close > max(between) >= df.Close.iloc[-2]:
+            return 1
+    if len(highs) >= 2:
+        (i1, a), (i2, b) = highs[-2], highs[-1]
+        between = [p for j, p in ctx["lows"] if i1 < j < i2]
+        if abs(a - b) < 0.5 * atr and between and x.Close < min(between) <= df.Close.iloc[-2]:
+            return -1
+    return 0
+
+
+def s_ict(df, ctx):
+    """ICT: buy in discount / sell in premium of the 50-candle range, with displacement, in a killzone."""
+    x = df.iloc[-1]
+    hour = df.index[-1].tz_convert("UTC").hour if df.index.tz is not None else df.index[-1].hour
+    killzone = ctx["tf"] == "1D" or 7 <= hour <= 10 or 12 <= hour <= 15
+    rng = df.iloc[-50:]
+    mid = (rng.High.max() + rng.Low.min()) / 2
+    displacement = abs(x.Close - x.Open) > 1.0 * df.atr.iloc[-1]
+    if killzone and displacement and x.Close > x.Open and x.Open < mid:
+        return 1
+    if killzone and displacement and x.Close < x.Open and x.Open > mid:
+        return -1
+    return 0
+
+
+STRATEGIES = {
+    "Trend": s_trend, "Indicators (EMA/RSI/MACD)": s_indicators, "Support/Resistance": s_support_resistance,
+    "Breakout & Retest": s_breakout_retest, "Liquidity Sweep": s_liquidity_sweep, "Fair Value Gap": s_fair_value_gap,
+    "Order Block": s_order_block, "SMC Structure (BOS)": s_smc_structure, "CRT": s_crt,
+    "Price Action": s_price_action, "Chart Pattern": s_chart_patterns, "ICT": s_ict,
+}
+
+
+# ---------------------------------------------------------------- news filter
+def load_news():
+    try:
+        r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=15)
+        events = r.json()
+    except Exception as e:
+        print("news feed unavailable:", e)
+        return []
+    out = []
+    for ev in events:
+        if ev.get("impact") != "High":
+            continue
+        try:
+            t = dt.datetime.fromisoformat(ev["date"]).astimezone(dt.timezone.utc)
+        except Exception:
+            continue
+        out.append((t, ev.get("country", ""), ev.get("title", "")))
+    return out
+
+
+def news_block(pair, news):
+    now = dt.datetime.now(dt.timezone.utc)
+    for t, cur, title in news:
+        if cur in CURRENCIES[pair] and abs((t - now).total_seconds()) <= NEWS_BLOCK_MIN * 60:
+            return f"{cur} {title}"
+    return None
+
+
+# ---------------------------------------------------------------- signal engine
+def evaluate(df, tf):
+    if len(df) < 220:
+        return None
+    highs, lows = swings(df)
+    ctx = {"highs": highs, "lows": lows, "tf": tf}
+    votes = {}
+    for name, fn in STRATEGIES.items():
+        try:
+            v = fn(df, ctx)
+        except Exception:
+            v = 0
+        if v:
+            votes[name] = v
+    bulls = [n for n, v in votes.items() if v > 0]
+    bears = [n for n, v in votes.items() if v < 0]
+    x = df.iloc[-1]
+    if len(bulls) >= MIN_CONFLUENCE and len(bulls) > len(bears) and x.Close > x.ema200:
+        side, agree = "BUY", bulls
+    elif len(bears) >= MIN_CONFLUENCE and len(bears) > len(bulls) and x.Close < x.ema200:
+        side, agree = "SELL", bears
+    else:
+        return None
+    atr, entry = float(x.atr), float(x.Close)
+    recent = df.iloc[-10:]
+    if side == "BUY":
+        sl = min(float(recent.Low.min()) - 0.2 * atr, entry - atr)
+    else:
+        sl = max(float(recent.High.max()) + 0.2 * atr, entry + atr)
+    risk = abs(entry - sl)
+    k = 1 if side == "BUY" else -1
+    return {"side": side, "entry": entry, "sl": sl, "tp1": entry + k * risk, "tp2": entry + 2 * k * risk,
+            "tp3": entry + 3 * k * risk, "agree": agree, "score": len(agree), "candle": str(df.index[-1]),
+            "bar": len(df)}
+
+
+def dec(p):
+    return 3 if "JPY" in p else 2 if p in ("XAUUSD", "BTCUSD") else 5
+
+
+def fmt(pair, tf, s):
+    d = dec(pair)
+    em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
+    conf = "\n".join(f"  \u2022 {a}" for a in s["agree"])
+    return (f"{em} {pair} {s['side']} ({tf})\n\n"
+            f"Entry: {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
+            f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
+            f"Confluence {s['score']}/{len(STRATEGIES)}:\n{conf}\n\n"
+            "Not financial advice. Risk no more than 1-2% per trade.")
+
+
+def send(text):
+    if DRY or not TOKEN:
+        print("DRY:", text.replace("\n", " | "))
+        return True
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                      data={"chat_id": CHAT_ID, "text": text}, timeout=15)
+    if not r.ok:
+        print("Telegram error:", r.text)
+    return r.ok
+
 
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
+    news = load_news()
     sent = 0
     for pair, tk in SYMBOLS.items():
-        for tf, args in TIMEFRAMES.items():
+        blocked = news_block(pair, news)
+        if blocked:
+            print(pair, "skipped for news:", blocked)
+            continue
+        for tf, (interval, period, resample, _) in TIMEFRAMES.items():
             try:
-                df = fetch(tk, *args)
-                s = signal(ind(df)) if not df.empty else None
-            except Exception as ex:
-                print(pair, tf, "error", ex); continue
-            if not s or state.get(f"{pair}_{tf}") == s["candle"]: continue
-            d = dec(pair); em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
-            txt = (f"{em} {pair} {s['side']} ({tf})\n\nEntry: {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
-                   f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nRSI: {s['rsi']:.1f}\n\n"
-                   "Not financial advice. Risk no more than 1-2% per trade.")
-            if os.environ.get("DRY"):
-                print("DRY", txt.replace("\n", " | ")); continue
-            r = requests.post(API, data={"chat_id": CHAT_ID, "text": txt}, timeout=15)
-            print(pair, tf, s["side"], r.status_code)
-            if r.ok:
-                state[f"{pair}_{tf}"] = s["candle"]; sent += 1
+                df = fetch(tk, interval, period, resample)
+                s = evaluate(add_indicators(df), tf) if not df.empty else None
+            except Exception as e:
+                print(pair, tf, "error", e)
+                continue
+            if not s:
+                continue
+            key = f"{pair}_{tf}"
+            prev = state.get(key)
+            if isinstance(prev, dict):
+                if prev.get("candle") == s["candle"]:
+                    continue
+                if prev.get("side") == s["side"] and prev.get("time") and \
+                        (pd.Timestamp(s["candle"]) - pd.Timestamp(prev["time"])).total_seconds() < \
+                        COOLDOWN_BARS * TIMEFRAMES[tf][3] * 60:
+                    continue
+            if send(fmt(pair, tf, s)):
+                state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"]}
+                sent += 1
+                print("sent", pair, tf, s["side"], s["agree"])
     json.dump(state, open(STATE_FILE, "w"))
     print("signals sent:", sent)
 
-if __name__ == "__main__": main()
+
+if __name__ == "__main__":
+    main()
