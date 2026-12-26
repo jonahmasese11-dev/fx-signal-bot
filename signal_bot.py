@@ -260,23 +260,109 @@ STRATEGIES = {
 
 
 # ---------------------------------------------------------------- news filter
-def load_news():
+CAL_URL = "https://economic-calendar.tradingview.com/events"
+CAL_COUNTRY = {"US": "USD", "EU": "EUR", "GB": "GBP", "JP": "JPY", "CH": "CHF", "AU": "AUD", "CA": "CAD", "NZ": "NZD"}
+
+
+def load_calendar(days=3):
+    """High-impact events from TradingView's economic calendar (raw dicts)."""
+    now = dt.datetime.now(dt.timezone.utc)
     try:
-        r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=15)
-        events = r.json()
+        r = requests.get(CAL_URL, timeout=15, headers={"Origin": "https://www.tradingview.com"},
+                         params={"from": (now - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                                 "to": (now + dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                                 "countries": ",".join(CAL_COUNTRY)})
+        return [e for e in r.json().get("result", []) if e.get("importance", -1) >= 1]
     except Exception as e:
-        print("news feed unavailable:", e)
+        print("calendar unavailable:", e)
         return []
+
+
+def ev_time(e):
+    return dt.datetime.fromisoformat(e["date"].replace("Z", "+00:00"))
+
+
+def load_news():
     out = []
-    for ev in events:
-        if ev.get("impact") != "High":
-            continue
+    for e in load_calendar():
         try:
-            t = dt.datetime.fromisoformat(ev["date"]).astimezone(dt.timezone.utc)
+            out.append((ev_time(e), CAL_COUNTRY.get(e["country"], ""), e["title"]))
         except Exception:
             continue
-        out.append((t, ev.get("country", ""), ev.get("title", "")))
     return out
+
+
+# ---------------------------------------------------------------- USD news warnings
+INVERSE = ("unemployment", "jobless", "claims", "continuing")   # higher number = weaker USD
+NEWS_WARN_MIN, NEWS_WARN_MAX = 25, 45   # warn this many minutes before the release
+
+
+def _num(v):
+    return f"{v:g}" if isinstance(v, (int, float)) else "n/a"
+
+
+def usd_expectation(e):
+    f, p = e.get("forecast"), e.get("previous")
+    if not isinstance(f, (int, float)) or not isinstance(p, (int, float)) or f == p:
+        return 0
+    k = 1 if f > p else -1
+    t = e["title"].lower()
+    if any(w in t for w in INVERSE):
+        k = -k
+    if any(w in t for w in ("non farm", "inflation rate", "core pce", "interest rate", "gdp growth")):
+        k *= 2                                     # headline releases count double
+    return k
+
+
+def _fmt_val(e, key):
+    v, raw = e.get(key), e.get(key + "Raw")
+    if not isinstance(v, (int, float)):
+        return "n/a"
+    unit = "%" if e.get("unit") == "%" else ""
+    if isinstance(raw, (int, float)) and v and abs(raw / v - 1000) < 1:
+        unit = "K"
+    elif isinstance(raw, (int, float)) and v and abs(raw / v - 1e6) < 1:
+        unit = "M"
+    return f"{v:g}{unit}"
+
+
+def news_warnings(state):
+    """Post a warning about high-impact USD news 25-45 minutes before it is released."""
+    warned = state.setdefault("_warned", [])
+    now = dt.datetime.now(dt.timezone.utc)
+    events = [e for e in load_calendar(days=1) if e.get("country") == "US"]
+    due = {}
+    for e in events:
+        try:
+            mins = (ev_time(e) - now).total_seconds() / 60
+        except Exception:
+            continue
+        if NEWS_WARN_MIN <= mins <= NEWS_WARN_MAX and e["id"] not in warned:
+            due.setdefault(e["date"], []).append(e)
+    for when, evs in due.items():
+        t_eat = ev_time(evs[0]).astimezone(dt.timezone(dt.timedelta(hours=3)))
+        lines, score = [], 0
+        for e in evs:
+            lines.append(f"\u2022 {e['title']}\n   Forecast: {_fmt_val(e, 'forecast')}  |  Previous: {_fmt_val(e, 'previous')}")
+            score += usd_expectation(e)
+        if score > 0:
+            bias = ("Expected: USD stronger \U0001F4C8\n"
+                    "XAUUSD, BTCUSD, EURUSD, GBPUSD likely pressured down. USDJPY, USDCAD, USDCHF likely up.")
+        elif score < 0:
+            bias = ("Expected: USD weaker \U0001F4C9\n"
+                    "XAUUSD, BTCUSD, EURUSD, GBPUSD likely supported up. USDJPY, USDCAD, USDCHF likely down.")
+        else:
+            bias = "Expected: no clear lean from the forecast. Wait for the actual number."
+        mins = int(round((ev_time(evs[0]) - now).total_seconds() / 60))
+        text = (f"\u26A0\uFE0F HIGH IMPACT USD NEWS in {mins} min\n\n"
+                f"\U0001F552 {t_eat.strftime('%H:%M')} EAT\n\n" + "\n".join(lines) + "\n\n" + bias + "\n\n"
+                "Be careful: spreads widen and price can spike both ways. "
+                "Avoid new entries 15 min before and after, and protect open trades.\n"
+                "Forecast-based outlook, not financial advice.")
+        if send(text):
+            warned.extend(e["id"] for e in evs)
+            print("news warning sent:", [e["title"] for e in evs])
+    state["_warned"] = warned[-200:]
 
 
 def news_block(pair, news):
@@ -473,7 +559,8 @@ def cached_news(state):
 
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
-    news = cached_news(state)
+    news = load_news()
+    news_warnings(state)
     track_open(state)
     now_eat = dt.datetime.now(EAT)
     today = now_eat.strftime("%Y-%m-%d")
