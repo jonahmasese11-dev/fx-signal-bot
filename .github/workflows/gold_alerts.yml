@@ -23,6 +23,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_PRIVATE_CHAT_ID: "7803866279"
+          TELEGRAM_GROUP_CHAT_ID: "-1002390188490"
         run: |
           git config user.name "fx-signal-bot"
           git config user.email "actions@github.com"

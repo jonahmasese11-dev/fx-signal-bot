@@ -16,7 +16,7 @@ Gold scalp alerts (private DM to Dan) - top-down, multi-strategy, multi-timefram
 6. Alert: entry, structure SL (capped 0.6-1.5 ATR), TP1 1R, TP2 2R, TP3 3R,
    and the strategies that agreed.
 
-Data: TradingView OANDA:XAUUSD. Env: TELEGRAM_BOT_TOKEN, TELEGRAM_PRIVATE_CHAT_ID.
+Data: TradingView OANDA:XAUUSD. Env: TELEGRAM_BOT_TOKEN, TELEGRAM_PRIVATE_CHAT_ID, TELEGRAM_GROUP_CHAT_ID.
 State: gold_alerts_state.json (last alerted bar per TF).
 """
 import os
@@ -35,6 +35,8 @@ tv.RES.setdefault("1M", "1")
 SYMBOL = "OANDA:XAUUSD"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_PRIVATE_CHAT_ID", "")
+GROUP_ID = os.environ.get("TELEGRAM_GROUP_CHAT_ID", "")   # Dan's community, also gets every alert
+CHATS = [c for c in (CHAT_ID, GROUP_ID) if c]
 STATE = "gold_alerts_state.json"
 
 MIN = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
@@ -236,15 +238,23 @@ def levels(df, side, entry):
 
 # ---------------------------------------------------------------- telegram
 def send(text, reply_to=None):
-    data = {"chat_id": CHAT_ID, "text": text}
-    if reply_to:
-        data["reply_to_message_id"] = reply_to
-        data["allow_sending_without_reply"] = True
-    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=15)
-    print("telegram:", r.status_code, r.text[:200])
-    if not r.ok:
-        return None
-    return r.json()["result"]["message_id"]
+    """Post to Dan's private chat and his community. Returns {chat_id: message_id}."""
+    if isinstance(reply_to, int):          # alerts sent before group posting began
+        reply_to = {CHAT_ID: reply_to}
+    out = {}
+    for chat in CHATS:
+        data = {"chat_id": chat, "text": text}
+        rid = (reply_to or {}).get(chat)
+        if reply_to is not None and rid is None:
+            continue                       # follow-ups only go where the alert went
+        if rid:
+            data["reply_to_message_id"] = rid
+            data["allow_sending_without_reply"] = True
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=15)
+        print("telegram", chat, r.status_code, r.text[:150])
+        if r.ok:
+            out[chat] = r.json()["result"]["message_id"]
+    return out
 
 
 # ---------------------------------------------------------------- trade follow-up (TP / SL / breakeven)
