@@ -1,0 +1,42 @@
+name: Gold scalp alerts (private)
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: gold-alerts
+  cancel-in-progress: false
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Check gold M5 setups every 5 minutes
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_PRIVATE_CHAT_ID: "7803866279"
+        run: |
+          git config user.name "fx-signal-bot"
+          git config user.email "actions@github.com"
+          END=$(( $(date +%s) + 340*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            NOW=$(date +%s)
+            sleep $(( 300 - NOW % 300 + 20 ))
+            python gold_alerts.py || echo "alert error, continuing"
+            if [ -f gold_alerts_state.json ]; then
+              git add gold_alerts_state.json
+              if ! git diff --cached --quiet; then
+                git commit -q -m "Update gold alert state"
+                git pull -q --rebase origin main || true
+                git push -q || echo "push failed"
+              fi
+            fi
+          done
