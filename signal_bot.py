@@ -464,6 +464,88 @@ def htf_bias(symbol, tf, cache):
     return 0
 
 
+# ---------------------------------------------------------------- results (0.01 lot)
+PIP = {"XAUUSD": 0.1, "BTCUSD": 1.0}
+UNITS_001 = {"XAUUSD": 1, "BTCUSD": 0.01}      # units in a 0.01 lot (Exness: gold 1 oz, BTC 0.01)
+
+
+def pip_size(pair):
+    return PIP.get(pair, 0.01 if "JPY" in pair else 0.0001)
+
+
+def usd_pnl(pair, move, price):
+    """Dollar result of a price move for a 0.01 lot."""
+    units = UNITS_001.get(pair, 1000)
+    pnl = move * units
+    if pair.startswith("USD") and pair != "USDUSD" and pair not in UNITS_001:
+        pnl /= price                               # quote currency is not USD
+    return pnl
+
+
+def record_close(state, t, outcome, exit_price=None):
+    """Counted at the highest TP reached; SL at the stop; MARKET at the given price."""
+    entry = t.get("entry", (t["sl"] + t["tp1"]) / 2)
+    k = 1 if t["side"] == "BUY" else -1
+    if outcome == "TP":
+        best = t["hits"][-1]
+        exit_price = t[best.lower()]
+        label = best
+    elif outcome == "SL":
+        exit_price, label = t["sl"], "SL"
+    else:
+        label = "Market"
+    move = (exit_price - entry) * k
+    state.setdefault("_closed", []).append({
+        "pair": t["pair"], "tf": t["tf"], "side": t["side"], "result": label,
+        "pips": round(move / pip_size(t["pair"]), 1), "usd": round(usd_pnl(t["pair"], move, exit_price), 2),
+        "closed": dt.datetime.now(dt.timezone.utc).isoformat()})
+    state["_closed"] = state["_closed"][-500:]
+
+
+def results_text(rows, title):
+    tps = [r for r in rows if r["result"].startswith("TP")]
+    sls = [r for r in rows if r["result"] == "SL"]
+    mk = [r for r in rows if r["result"] == "Market"]
+    pips = sum(r["pips"] for r in rows)
+    usd = sum(r["usd"] for r in rows)
+    win = len(tps) / len(rows) * 100 if rows else 0
+    lines = []
+    for r in rows:
+        em = "\u2705" if r["usd"] > 0 else "\u274C" if r["usd"] < 0 else "\u2696\uFE0F"
+        tag = " SCALP" if r["tf"] in SCALP_TFS else ""
+        lines.append(f"{em} {r['pair']} {r['side']}{tag} ({r['tf']}) {r['result']}: "
+                     f"{r['pips']:+g} pips, {'+' if r['usd'] >= 0 else '-'}${abs(r['usd']):.2f}")
+    net = f"{'+' if usd >= 0 else '-'}${abs(usd):.2f}"
+    dot = "\U0001F7E2" if usd >= 0 else "\U0001F534"
+    return (f"\U0001F4CA {title}\n\n" + "\n".join(lines) + "\n\n"
+            f"Trades closed: {len(rows)}\nTP hits: {len(tps)}  |  Stop losses: {len(sls)}"
+            + (f"  |  Closed at market: {len(mk)}" if mk else "") + "\n"
+            f"Win rate: {win:.0f}%\n"
+            f"Net pips: {pips:+.1f}\n"
+            f"Net result (0.01 lot): {dot} {net}\n\n"
+            "Counted at the highest TP reached per trade.")
+
+
+def reports(state):
+    """Daily results at 23:50 EAT, weekly results on Saturday 10:00 EAT."""
+    now = dt.datetime.now(EAT)
+    rep = state.setdefault("_reports", {})
+    closed = [dict(r, t=dt.datetime.fromisoformat(r["closed"]).astimezone(EAT)) for r in state.get("_closed", [])]
+    day = now.strftime("%Y-%m-%d")
+    if now.hour == 23 and now.minute >= 50 and rep.get("daily") != day:
+        rows = [r for r in closed if r["t"].strftime("%Y-%m-%d") == day]
+        if rows:
+            send(results_text(rows, f"DAILY RESULTS, {now.strftime('%a %d %b %Y')}"))
+        rep["daily"] = day
+    week = now.strftime("%G-W%V")
+    if now.weekday() == 5 and now.hour >= 10 and rep.get("weekly") != week:
+        start = now - dt.timedelta(days=7)
+        rows = [r for r in closed if r["t"] >= start]
+        if rows:
+            send(results_text(rows, f"WEEKLY RESULTS, {start.strftime('%d %b')} to {now.strftime('%d %b %Y')}"))
+        rep["weekly"] = week
+
+
 # ---------------------------------------------------------------- trade tracking
 MAX_OPEN_HOURS = {"5M": 12, "15M": 24, "30M": 48, "1H": 72, "4H": 168}
 
@@ -497,6 +579,7 @@ def track_open(state):
                 else:
                     msg = f"\u274C {tag}{t['pair']} {t['side']} ({t['tf']}) STOP LOSS hit at {t['sl']:.{d}f}. Trade closed."
                 send(msg, t["msg"]); print("tracked", msg)
+                record_close(state, t, "TP" if hits else "SL")
                 done = True
                 break
             for name in ("TP1", "TP2", "TP3"):
@@ -507,12 +590,20 @@ def track_open(state):
                     msg = f"\u2705 {tag}{t['pair']} {t['side']} ({t['tf']}) {name} hit at {lvl:.{d}f}.{extra}"
                     send(msg, t["msg"]); print("tracked", msg)
             if "TP3" in t["hits"]:
+                record_close(state, t, "TP")
                 done = True
                 break
         if not done and len(bars):
             t["opened"] = str(bars.index[-1])   # resume from the last checked candle (re-checked next scan)
         age = pd.Timestamp.now(tz="UTC") - pd.Timestamp(t["posted"])
         if not done and age > pd.Timedelta(hours=MAX_OPEN_HOURS.get(t["tf"], 72)):
+            last = float(df.Close.iloc[-1])
+            if t["hits"]:
+                record_close(state, t, "TP")
+            else:
+                record_close(state, t, "MARKET", last)
+                send(f"\u23F1 {tag}{t['pair']} {t['side']} ({t['tf']}) closed at market {last:.{d}f} "
+                     f"(no TP or SL after {MAX_OPEN_HOURS.get(t['tf'], 72)}h).", t["msg"])
             print("track", t["pair"], t["tf"], "expired without TP/SL")
             done = True
         if not done:
@@ -562,6 +653,7 @@ def main():
     news = load_news()
     news_warnings(state)
     track_open(state)
+    reports(state)
     now_eat = dt.datetime.now(EAT)
     today = now_eat.strftime("%Y-%m-%d")
     daily = state.get("_daily", {})
