@@ -35,9 +35,10 @@ CURRENCIES = {"XAUUSD": ["USD"], "BTCUSD": ["USD"], "EURUSD": ["EUR", "USD"], "G
               "USDJPY": ["USD", "JPY"], "USDCHF": ["USD", "CHF"], "AUDUSD": ["AUD", "USD"],
               "USDCAD": ["USD", "CAD"], "NZDUSD": ["NZD", "USD"]}
 # Day-trading timeframes, each confirmed by the next higher timeframe's trend
-TIMEFRAMES = {"30M": 30, "1H": 60, "4H": 240}
-HIGHER = {"30M": "4H", "1H": "4H", "4H": "1D"}
-TF_MIN = {"30M": 30, "1H": 60, "4H": 240, "1D": 1440}
+TIMEFRAMES = {"5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
+HIGHER = {"5M": "1H", "15M": "1H", "30M": "4H", "1H": "4H", "4H": "1D"}
+TF_MIN = {"5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240, "1D": 1440}
+SCALP_TFS = {"5M", "15M"}   # scalp signals: tighter stop, marked SCALP
 
 
 # ---------------------------------------------------------------- data
@@ -303,18 +304,26 @@ def evaluate(df, tf):
     bulls = [n for n, v in votes.items() if v > 0]
     bears = [n for n, v in votes.items() if v < 0]
     x = df.iloc[-1]
-    if len(bulls) >= MIN_CONFLUENCE and len(bulls) > len(bears) and x.Close > x.ema200:
+    need = MIN_CONFLUENCE + 1 if tf in SCALP_TFS else MIN_CONFLUENCE   # scalps need 4+ to cut noise
+    if len(bulls) >= need and len(bulls) > len(bears) and x.Close > x.ema200:
         side, agree = "BUY", bulls
-    elif len(bears) >= MIN_CONFLUENCE and len(bears) > len(bulls) and x.Close < x.ema200:
+    elif len(bears) >= need and len(bears) > len(bulls) and x.Close < x.ema200:
         side, agree = "SELL", bears
     else:
         return None
     atr, entry = float(x.atr), float(x.Close)
-    recent = df.iloc[-10:]
-    if side == "BUY":
-        sl = min(float(recent.Low.min()) - 0.2 * atr, entry - atr)
+    if tf in SCALP_TFS:     # scalp: stop just beyond the last 5 candles, capped at 1.2 ATR
+        recent = df.iloc[-5:]
+        if side == "BUY":
+            sl = max(min(float(recent.Low.min()) - 0.1 * atr, entry - 0.6 * atr), entry - 1.2 * atr)
+        else:
+            sl = min(max(float(recent.High.max()) + 0.1 * atr, entry + 0.6 * atr), entry + 1.2 * atr)
     else:
-        sl = max(float(recent.High.max()) + 0.2 * atr, entry + atr)
+        recent = df.iloc[-10:]
+        if side == "BUY":
+            sl = min(float(recent.Low.min()) - 0.2 * atr, entry - atr)
+        else:
+            sl = max(float(recent.High.max()) + 0.2 * atr, entry + atr)
     risk = abs(entry - sl)
     k = 1 if side == "BUY" else -1
     return {"side": side, "entry": entry, "sl": sl, "tp1": entry + k * risk, "tp2": entry + 2 * k * risk,
@@ -330,7 +339,8 @@ def fmt(pair, tf, s):
     d = dec(pair)
     em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
     conf = "\n".join(f"  \u2022 {a}" for a in s["agree"])
-    return (f"{em} {pair} {s['side']} ({tf})\n\n"
+    tag = "\u26A1 SCALP " if tf in SCALP_TFS else ""
+    return (f"{em} {tag}{pair} {s['side']} ({tf})\n\n"
             f"Entry (live): {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
             f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
             f"Confluence {s['score']}/{len(STRATEGIES)}:\n{conf}\n\n"
@@ -380,7 +390,9 @@ def main():
                 df, live, ok = fetch(sym, tf)
                 if not ok:
                     print(pair, tf, "market closed or stale data, skipped")
-                    break
+                    if tf == "4H":
+                        break
+                    continue
                 s = evaluate(add_indicators(df), tf)
                 if not s:
                     continue

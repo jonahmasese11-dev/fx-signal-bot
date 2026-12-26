@@ -4,7 +4,7 @@ import pandas as pd
 from websocket import create_connection
 
 WS = "wss://data.tradingview.com/socket.io/websocket"
-RES = {"15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": "1D"}
+RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": "1D"}
 
 
 def _sid(p):
