@@ -11,7 +11,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,14 +19,24 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Scan and post signals
+      - name: Scan every 5 minutes (loop inside one long run, since GitHub delays cron)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: "-1002390188490"
-        run: python signal_bot.py
-      - name: Save sent-signal memory
         run: |
           git config user.name "fx-signal-bot"
           git config user.email "actions@github.com"
-          git add sent_signals.json
-          git diff --cached --quiet || (git commit -m "Update sent signals" && git push)
+          END=$(( $(date +%s) + 340*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            echo "=== scan $(date -u +%FT%TZ) ==="
+            python signal_bot.py || echo "scan error, continuing"
+            git add sent_signals.json
+            if ! git diff --cached --quiet; then
+              git commit -q -m "Update sent signals"
+              git pull -q --rebase origin main || true
+              git push -q || echo "push failed, will retry next loop"
+            fi
+            NOW=$(date +%s)
+            SLEEP=$(( 300 - NOW % 300 ))
+            sleep $SLEEP
+          done
