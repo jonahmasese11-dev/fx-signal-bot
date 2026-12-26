@@ -1,29 +1,33 @@
 """
-Gold scalp alerts (private DM to Dan) - top-down, multi-timeframe.
+Gold scalp alerts (private DM to Dan) - top-down, multi-strategy, multi-timeframe.
 
 1. Analysis (higher TFs): 4H and 1H must agree on direction
    (close vs EMA50, EMA50 vs EMA200, EMA50 sloping that way).
-2. Entry setups on 30M, 15M and 5M: EMA9/21 cross or pullback into EMA21
-   with a rejection candle, RSI(7) in the momentum zone, with the bias.
-3. Confirmation on the next lower TF (30M->15M, 15M->5M, 5M->1M):
-   last closed candle closes in the trade direction, above/below EMA9,
-   with EMA9 on the right side of EMA21.
-4. Alert: entry, SL (1.2x ATR14 of the entry TF), TP 1.5R, breakeven level.
+2. Entry TFs 30M, 15M, 5M: 18 strategies vote on the last closed candle:
+   the 12 from signal_bot.py (Trend, EMA/RSI/MACD, Support/Resistance,
+   Breakout & Retest, Liquidity Sweep, Fair Value Gap, Order Block,
+   SMC BOS/CHoCH, CRT, Price Action, Chart Patterns, ICT) plus
+   EMA scalp (9/21 cross or EMA21 pullback), Fibonacci golden zone,
+   Bollinger Bands, Stochastic, Asian range breakout, Daily pivots.
+   A setup needs MIN_VOTES (5) agreeing with the bias and more than oppose.
+3. Confirmation on the next lower TF (30M->15M, 15M->5M, 5M->1M).
+4. Filters: London/New York session, high-impact USD news (30 min), spread-free.
+5. Alert: entry, structure SL (capped 0.6-1.5 ATR), TP1 1R, TP2 2R, TP3 3R,
+   and the strategies that agreed.
 
-Data: TradingView OANDA:XAUUSD, closed candles only.
-Session: 07:00-19:00 UTC Mon-Fri (10am-10pm Nairobi), Friday cutoff 18:00 UTC.
-Env: TELEGRAM_BOT_TOKEN, TELEGRAM_PRIVATE_CHAT_ID
-State: gold_alerts_state.json (last alerted bar per TF)
+Data: TradingView OANDA:XAUUSD. Env: TELEGRAM_BOT_TOKEN, TELEGRAM_PRIVATE_CHAT_ID.
+State: gold_alerts_state.json (last alerted bar per TF).
 """
 import os
 import json
 from datetime import datetime, timezone
 
+import numpy as np
 import requests
 import pandas as pd
 
 import tv
-from scalper import ema, rsi, atr, in_session
+import signal_bot as sb
 
 tv.RES.setdefault("1M", "1")
 
@@ -34,87 +38,202 @@ STATE = "gold_alerts_state.json"
 
 MIN = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
 ENTRY_TFS = [("30M", "15M"), ("15M", "5M"), ("5M", "1M")]   # (entry, confirm)
-SL_ATR, TP_R = 1.2, 1.5
-RSI_BUY = (52, 75)
-RSI_SELL = (25, 48)
+MIN_VOTES = 5
+START_H, END_H, FRI_CUT = 7, 19, 18     # UTC
 
 
-def bars(tf, upto=None):
-    df = tv.get_bars(SYMBOL, tf, n=400)
-    if df.empty:
-        return None
-    df = df.rename(columns=str.lower)
+# ---------------------------------------------------------------- data
+def prep(df):
+    df = df.copy()
     df.index.name = "time"
-    df = df.reset_index()
-    upto = upto or pd.Timestamp.now(tz="UTC")
-    return closed(df, tf, upto)
+    return sb.add_indicators(df)
 
 
 def closed(df, tf, upto):
-    return df[df["time"] + pd.Timedelta(minutes=MIN[tf]) <= upto].reset_index(drop=True)
+    return df[df.index + pd.Timedelta(minutes=MIN[tf]) <= upto]
 
 
-def bias(df):
-    """+1 up, -1 down, 0 mixed, from a higher-TF frame."""
-    if df is None or len(df) < 210:
-        return 0
-    c = df["close"]
-    e50, e200 = ema(c, 50), ema(c, 200)
-    i = len(df) - 1
-    if c[i] > e50[i] > e200[i] and e50[i] > e50[i - 3]:
+def in_session(now):
+    if now.weekday() >= 5 or (now.weekday() == 4 and now.hour >= FRI_CUT):
+        return False
+    return START_H <= now.hour < END_H
+
+
+# ---------------------------------------------------------------- extra strategies (+1 / -1 / 0)
+def s_ema_scalp(df, ctx):
+    x, p = df.iloc[-1], df.iloc[-2]
+    body, rng = abs(x.Close - x.Open), x.High - x.Low
+    if p.ema9 <= p.ema21 < x.ema9 or (x.ema9 > x.ema21 and x.Low <= x.ema21 and x.Close > x.ema9
+                                       and x.Close > x.Open and body >= 0.3 * rng):
         return 1
-    if c[i] < e50[i] < e200[i] and e50[i] < e50[i - 3]:
+    if p.ema9 >= p.ema21 > x.ema9 or (x.ema9 < x.ema21 and x.High >= x.ema21 and x.Close < x.ema9
+                                       and x.Close < x.Open and body >= 0.3 * rng):
         return -1
     return 0
 
 
-def setup(df, side):
-    """Entry-TF trigger in the bias direction. Returns ATR or 0."""
-    if df is None or len(df) < 60:
-        return 0.0
-    c = df["close"]
-    f, s = ema(c, 9), ema(c, 21)
-    r, a = rsi(c, 7), atr(df, 14)
-    i = len(df) - 1
-    o1, h1, l1, c1 = df["open"][i], df["high"][i], df["low"][i], c[i]
-    body, rng = abs(c1 - o1), h1 - l1
-    if side == 1:
-        cross = f[i - 1] <= s[i - 1] and f[i] > s[i]
-        pb = f[i] > s[i] and l1 <= s[i] and c1 > f[i] and c1 > o1 and body >= 0.3 * rng
-        ok = RSI_BUY[0] <= r[i] <= RSI_BUY[1]
-    else:
-        cross = f[i - 1] >= s[i - 1] and f[i] < s[i]
-        pb = f[i] < s[i] and h1 >= s[i] and c1 < f[i] and c1 < o1 and body >= 0.3 * rng
-        ok = RSI_SELL[0] <= r[i] <= RSI_SELL[1]
-    return float(a[i]) if ok and (cross or pb) else 0.0
+def s_fibonacci(df, ctx):
+    """Pullback into the 50-61.8% zone of the last swing leg, rejected."""
+    if not ctx["highs"] or not ctx["lows"]:
+        return 0
+    (ih, h), (il, l) = ctx["highs"][-1], ctx["lows"][-1]
+    x = df.iloc[-1]
+    leg = h - l
+    if leg <= 0:
+        return 0
+    if il < ih:   # up leg, buy the retracement
+        z_top, z_bot = h - 0.5 * leg, h - 0.618 * leg
+        if x.Low <= z_top and x.Close > z_bot and x.Close > x.Open:
+            return 1
+    else:         # down leg, sell the retracement
+        z_bot, z_top = l + 0.5 * leg, l + 0.618 * leg
+        if x.High >= z_bot and x.Close < z_top and x.Close < x.Open:
+            return -1
+    return 0
+
+
+def s_bollinger(df, ctx):
+    c = df.Close
+    mid = c.rolling(20).mean()
+    sd = c.rolling(20).std()
+    lo, hi = mid - 2 * sd, mid + 2 * sd
+    x = df.iloc[-1]
+    if x.Low <= lo.iloc[-1] and x.Close > lo.iloc[-1] and x.Close > x.Open:
+        return 1
+    if x.High >= hi.iloc[-1] and x.Close < hi.iloc[-1] and x.Close < x.Open:
+        return -1
+    return 0
+
+
+def s_stochastic(df, ctx):
+    ll, hh = df.Low.rolling(14).min(), df.High.rolling(14).max()
+    k = (100 * (df.Close - ll) / (hh - ll).replace(0, np.nan)).rolling(3).mean()
+    d = k.rolling(3).mean()
+    if k.iloc[-2] <= d.iloc[-2] and k.iloc[-1] > d.iloc[-1] and k.iloc[-2] < 30:
+        return 1
+    if k.iloc[-2] >= d.iloc[-2] and k.iloc[-1] < d.iloc[-1] and k.iloc[-2] > 70:
+        return -1
+    return 0
+
+
+def s_asian_breakout(df, ctx):
+    """Break of the Asian session (00-07 UTC) range during London/NY."""
+    t = df.index[-1]
+    if t.hour < 7:
+        return 0
+    day = df[(df.index >= t.normalize()) & (df.index < t.normalize() + pd.Timedelta(hours=7))]
+    if len(day) < 3:
+        return 0
+    hi, lo = day.High.max(), day.Low.min()
+    p, x = df.iloc[-2], df.iloc[-1]
+    if p.Close <= hi < x.Close:
+        return 1
+    if p.Close >= lo > x.Close:
+        return -1
+    return 0
+
+
+def s_pivots(df, ctx):
+    """Bounce off yesterday's classic pivot / S1 / R1."""
+    piv = ctx.get("pivots")
+    if not piv:
+        return 0
+    x, atr = df.iloc[-1], df.atr.iloc[-1]
+    for lvl in (piv["S1"], piv["P"], piv["S2"]):
+        if abs(x.Low - lvl) < 0.3 * atr and x.Close > lvl and x.Close > x.Open:
+            return 1
+    for lvl in (piv["R1"], piv["P"], piv["R2"]):
+        if abs(x.High - lvl) < 0.3 * atr and x.Close < lvl and x.Close < x.Open:
+            return -1
+    return 0
+
+
+STRATEGIES = dict(sb.STRATEGIES)
+STRATEGIES.update({
+    "EMA Scalp": s_ema_scalp, "Fibonacci 50-61.8": s_fibonacci, "Bollinger Bands": s_bollinger,
+    "Stochastic": s_stochastic, "Asian Range Breakout": s_asian_breakout, "Daily Pivots": s_pivots,
+})
+
+
+# ---------------------------------------------------------------- engine
+def bias(df):
+    if df is None or len(df) < 210:
+        return 0
+    x, e50 = df.iloc[-1], df.ema50
+    if x.Close > x.ema50 > x.ema200 and e50.iloc[-1] > e50.iloc[-4]:
+        return 1
+    if x.Close < x.ema50 < x.ema200 and e50.iloc[-1] < e50.iloc[-4]:
+        return -1
+    return 0
+
+
+def pivots(h1, upto):
+    days = h1[h1.index < upto.normalize()]
+    if days.empty:
+        return None
+    y = days[days.index >= days.index[-1].normalize()]
+    H, L, C = y.High.max(), y.Low.min(), y.Close.iloc[-1]
+    P = (H + L + C) / 3
+    return {"P": P, "R1": 2 * P - L, "S1": 2 * P - H, "R2": P + (H - L), "S2": P - (H - L)}
+
+
+def votes(df, tf, piv):
+    highs, lows = sb.swings(df)
+    ctx = {"highs": highs, "lows": lows, "tf": tf, "pivots": piv}
+    out = {}
+    for name, fn in STRATEGIES.items():
+        try:
+            v = fn(df, ctx)
+        except Exception:
+            v = 0
+        if v:
+            out[name] = int(v)
+    return out
 
 
 def confirm(df, side):
     if df is None or len(df) < 30:
         return False
-    c = df["close"]
-    f, s = ema(c, 9), ema(c, 21)
-    i = len(df) - 1
-    o1, c1 = df["open"][i], c[i]
+    x = df.iloc[-1]
     if side == 1:
-        return c1 > o1 and c1 > f[i] and f[i] > s[i]
-    return c1 < o1 and c1 < f[i] and f[i] < s[i]
+        return x.Close > x.Open and x.Close > x.ema9 and x.ema9 > x.ema21
+    return x.Close < x.Open and x.Close < x.ema9 and x.ema9 < x.ema21
 
 
-def evaluate(data):
-    """data: dict tf->closed frame. Returns list of (entry_tf, confirm_tf, side, atr, bar_time)."""
+def evaluate(data, upto):
     b4, b1 = bias(data["4H"]), bias(data["1H"])
     if b4 == 0 or b4 != b1:
         return b4, b1, []
     side = b4
-    out = []
+    piv = pivots(data["1H"], upto)
+    hits = []
     for etf, ctf in ENTRY_TFS:
-        a = setup(data[etf], side)
-        if a and confirm(data[ctf], side):
-            out.append((etf, ctf, side, a, data[etf]["time"].iloc[-1]))
-    return b4, b1, out
+        df = data[etf]
+        if len(df) < 220:
+            continue
+        v = votes(df, etf, piv)
+        agree = [n for n, s in v.items() if s == side]
+        against = [n for n, s in v.items() if s == -side]
+        if len(agree) >= MIN_VOTES and len(agree) > len(against) and confirm(data[ctf], side):
+            hits.append({"tf": etf, "ctf": ctf, "side": side, "agree": agree,
+                         "bar": str(df.index[-1]), "df": df})
+    return b4, b1, hits
 
 
+def levels(df, side, entry):
+    atr = float(df.atr.iloc[-1])
+    recent = df.iloc[-5:]
+    if side == 1:
+        sl = float(recent.Low.min()) - 0.1 * atr
+        sl = min(max(sl, entry - 1.5 * atr), entry - 0.6 * atr)
+    else:
+        sl = float(recent.High.max()) + 0.1 * atr
+        sl = max(min(sl, entry + 1.5 * atr), entry + 0.6 * atr)
+    r = abs(entry - sl)
+    return sl, [entry + side * k * r for k in (1, 2, 3)]
+
+
+# ---------------------------------------------------------------- telegram
 def send(text):
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
                       data={"chat_id": CHAT_ID, "text": text}, timeout=15)
@@ -130,47 +249,52 @@ def load_state():
 
 
 def main():
-    now = datetime.now(timezone.utc)
+    now = pd.Timestamp(datetime.now(timezone.utc))
     if not in_session(now):
         print("outside session", now.isoformat())
         return
-    data = {tf: bars(tf) for tf in ["4H", "1H", "30M", "15M", "5M", "1M"]}
-    if any(v is None for v in data.values()):
-        print("no data")
+    data = {}
+    for tf in ["4H", "1H", "30M", "15M", "5M", "1M"]:
+        raw = tv.get_bars(SYMBOL, tf, n=400 if tf != "1H" else 600)
+        if raw.empty:
+            print("no data", tf)
+            return
+        data[tf] = closed(prep(raw), tf, now)
+    if now - data["1M"].index[-1] > pd.Timedelta(minutes=15):
+        print("stale data, market likely closed", data["1M"].index[-1])
         return
-    last = data["1M"]["time"].iloc[-1]
-    if pd.Timestamp(now) - last > pd.Timedelta(minutes=15):
-        print("stale data, market likely closed", last)
+    blocked = sb.news_block("XAUUSD", sb.load_news())
+    if blocked:
+        print("news block:", blocked)
         return
-    price = float(data["1M"]["close"].iloc[-1])
-    b4, b1, hits = evaluate(data)
-    print(now.isoformat(), "bias 4H", b4, "1H", b1, "hits", [(h[0], h[2]) for h in hits])
+    b4, b1, hits = evaluate(data, now)
+    print(now.isoformat(), "bias 4H", b4, "1H", b1, "hits", [(h["tf"], len(h["agree"])) for h in hits])
     st = load_state()
-    fresh = [h for h in hits if st.get(h[0]) != str(h[4])]
+    fresh = [h for h in hits if st.get(h["tf"]) != h["bar"]]
     if not fresh:
         return
-    etf, ctf, side, a, t = max(fresh, key=lambda h: MIN[h[0]])   # highest entry TF leads
-    sl_d = SL_ATR * a
-    sl = price - side * sl_d
-    tp = price + side * TP_R * sl_d
-    be = price + side * sl_d
+    best = max(fresh, key=lambda h: (MIN[h["tf"]], len(h["agree"])))
+    side = best["side"]
+    entry = float(data["1M"].Close.iloc[-1])
+    sl, tps = levels(best["df"], side, entry)
     word = "BUY" if side == 1 else "SELL"
-    also = [h[0] for h in fresh if h[0] != etf]
     trend = "up" if side == 1 else "down"
+    also = [h["tf"] for h in fresh if h is not best]
     text = (
         f"GOLD SCALP {word} (XAUUSDm)\n"
         f"Bias: 4H + 1H {trend}trend\n"
-        f"Entry TF: {etf}, confirmed on {ctf}" + (f" (also {', '.join(also)})" if also else "") + "\n"
-        f"Entry: {price:.2f} (market now)\n"
-        f"SL: {sl:.2f}  ({sl_d:.2f} away)\n"
-        f"TP: {tp:.2f}  (1:{TP_R:g})\n"
-        f"Move SL to entry at {be:.2f}\n"
-        f"Time: {pd.Timestamp(now).tz_convert('Africa/Nairobi'):%H:%M} Nairobi\n"
-        f"Risk 1% max."
+        f"Entry TF: {best['tf']}, confirmed on {best['ctf']}" + (f" (also {', '.join(also)})" if also else "") + "\n"
+        f"Entry: {entry:.2f} (market now)\n"
+        f"SL: {sl:.2f}\n"
+        f"TP1: {tps[0]:.2f}  (1R, move SL to entry)\n"
+        f"TP2: {tps[1]:.2f}  (2R)\n"
+        f"TP3: {tps[2]:.2f}  (3R)\n"
+        f"Confluence {len(best['agree'])}/{len(STRATEGIES)}: {', '.join(best['agree'])}\n"
+        f"Time: {now.tz_convert('Africa/Nairobi'):%H:%M} Nairobi. Risk 1% max."
     )
     if send(text):
         for h in fresh:
-            st[h[0]] = str(h[4])
+            st[h["tf"]] = h["bar"]
         json.dump(st, open(STATE, "w"))
 
 
