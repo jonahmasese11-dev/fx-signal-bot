@@ -433,12 +433,66 @@ def track_open(state):
     state["_open"] = still
 
 
+# ---------------------------------------------------------------- quality and daily limits
+DAILY_MAX = 10            # signals per day (EAT day)
+PER_PAIR_MAX = 2          # signals per pair per day
+DAY_MIN_SCORE = 4         # day-trade signals need 4+ of 12 strategies
+SCALP_MIN_SCORE = 5       # scalps need 5+
+TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
+EAT = dt.timezone(dt.timedelta(hours=3))
+
+
+def tv_ratings(symbols):
+    """TradingView's own technical rating (26 oscillators and moving averages) per timeframe, -1..+1."""
+    cols = [f"Recommend.All|{r}" if r else "Recommend.All" for r in TV_RES.values()]
+    try:
+        r = requests.post("https://scanner.tradingview.com/global/scan", timeout=15,
+                          json={"symbols": {"tickers": list(symbols)}, "columns": cols})
+        out = {}
+        for row in r.json()["data"]:
+            out[row["s"]] = dict(zip(TV_RES.keys(), row["d"]))
+        return out
+    except Exception as e:
+        print("TradingView ratings unavailable:", e)
+        return {}
+
+
+def cached_news(state):
+    """ForexFactory calendar, fetched at most every 4 hours (the feed rate-limits)."""
+    c = state.get("_news", {})
+    now = dt.datetime.now(dt.timezone.utc)
+    if c.get("t") and (now - dt.datetime.fromisoformat(c["t"])).total_seconds() < 4 * 3600 and c.get("ev"):
+        return [(dt.datetime.fromisoformat(t), cur, title) for t, cur, title in c["ev"]]
+    news = load_news()
+    if news:
+        state["_news"] = {"t": now.isoformat(), "ev": [(t.isoformat(), cur, title) for t, cur, title in news]}
+        return news
+    return [(dt.datetime.fromisoformat(t), cur, title) for t, cur, title in c.get("ev", [])]
+
+
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
-    news = load_news()
+    news = cached_news(state)
     track_open(state)
-    sent = 0
+    now_eat = dt.datetime.now(EAT)
+    today = now_eat.strftime("%Y-%m-%d")
+    daily = state.get("_daily", {})
+    if daily.get("date") != today:
+        daily = {"date": today, "count": 0, "pairs": {}}
+    # pace the 10 across the day so they are not all used up in the morning
+    pace_cap = min(DAILY_MAX, 2 + int((now_eat.hour + now_eat.minute / 60) * DAILY_MAX / 24))
+    if daily["count"] >= pace_cap:
+        print(f"daily budget: {daily['count']}/{DAILY_MAX} used (pace cap {pace_cap}), tracking only")
+        state["_daily"] = daily
+        json.dump(state, open(STATE_FILE, "w"))
+        return
+    ratings = tv_ratings(SYMBOLS.values())
+    candidates = []
     for pair, sym in SYMBOLS.items():
+        if daily["pairs"].get(pair, 0) >= PER_PAIR_MAX:
+            continue
+        if any(t["pair"] == pair for t in state.get("_open", [])):
+            continue                         # one running trade per pair at a time
         blocked = news_block(pair, news)
         if blocked:
             print(pair, "skipped for news:", blocked)
@@ -455,6 +509,9 @@ def main():
                 s = evaluate(add_indicators(df), tf)
                 if not s:
                     continue
+                need = SCALP_MIN_SCORE if tf in SCALP_TFS else DAY_MIN_SCORE
+                if s["score"] < need:
+                    continue
                 bias = htf_bias(sym, tf, cache)
             except Exception as e:
                 print(pair, tf, "error", e)
@@ -463,13 +520,18 @@ def main():
             if bias != k:
                 print(pair, tf, s["side"], "rejected: higher timeframe disagrees")
                 continue
-            # re-anchor to the live price; skip if price already ran to TP1 or through the stop
-            if (live - s["sl"]) * k <= 0 or (live - s["tp1"]) * k >= 0:
-                print(pair, tf, "rejected: live price already past stop/TP1")
+            rt = ratings.get(sym, {})
+            r_tf, r_h = rt.get(tf), rt.get(HIGHER[tf])
+            if r_tf is None or r_h is None or r_tf * k < 0.1 or r_h * k < 0.1:
+                print(pair, tf, s["side"], "rejected: TradingView rating disagrees", r_tf, r_h)
+                continue
+            if (live - s["sl"]) * k <= 0 or (live - s["sl"]) * k < 0.5 * abs(s["entry"] - s["sl"]) \
+                    or (live - s["tp1"]) * k >= 0:
+                print(pair, tf, "rejected: live price moved too far from the setup")
                 continue
             risk = abs(live - s["sl"])
             s.update(entry=live, tp1=live + k * risk, tp2=live + 2 * k * risk, tp3=live + 3 * k * risk)
-            s["agree"] = s["agree"] + [f"{HIGHER[tf]} trend"]
+            s["agree"] = s["agree"] + [f"{HIGHER[tf]} trend", "TradingView rating " + ("Buy" if k > 0 else "Sell")]
             key = f"{pair}_{tf}"
             prev = state.get(key)
             if isinstance(prev, dict):
@@ -478,18 +540,31 @@ def main():
                 if prev.get("side") == s["side"] and \
                         (pd.Timestamp(s["candle"]) - pd.Timestamp(prev["time"])).total_seconds() < COOLDOWN_BARS * TIMEFRAMES[tf] * 60:
                     continue
-            mid = send(fmt(pair, tf, s))
-            if mid:
-                state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"], "msg": mid}
-                now = pd.Timestamp.now(tz="UTC")
-                state.setdefault("_open", []).append({
-                    "pair": pair, "tf": tf, "side": s["side"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
-                    "tp3": s["tp3"], "msg": mid, "hits": [], "posted": str(now),
-                    "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
-                sent += 1
-                print("sent", pair, tf, s["side"], s["agree"])
+            quality = s["score"] + abs(r_tf) + abs(r_h) + (0.5 if tf not in SCALP_TFS else 0)
+            candidates.append((quality, pair, tf, s))
+    # best setups first, one per pair, within today's budget
+    candidates.sort(key=lambda c: -c[0])
+    sent, used = 0, set()
+    for quality, pair, tf, s in candidates:
+        if pair in used or daily["count"] >= pace_cap:
+            continue
+        mid = send(fmt(pair, tf, s))
+        if mid:
+            used.add(pair)
+            key = f"{pair}_{tf}"
+            state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"], "msg": mid}
+            now = pd.Timestamp.now(tz="UTC")
+            state.setdefault("_open", []).append({
+                "pair": pair, "tf": tf, "side": s["side"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
+                "tp3": s["tp3"], "msg": mid, "hits": [], "posted": str(now),
+                "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
+            daily["count"] += 1
+            daily["pairs"][pair] = daily["pairs"].get(pair, 0) + 1
+            sent += 1
+            print("sent", pair, tf, s["side"], round(quality, 2), s["agree"])
+    state["_daily"] = daily
     json.dump(state, open(STATE_FILE, "w"))
-    print("signals sent:", sent)
+    print(f"signals sent: {sent} (today {daily['count']}/{DAILY_MAX})")
 
 
 if __name__ == "__main__":
