@@ -347,12 +347,15 @@ def fmt(pair, tf, s):
             "Not financial advice. Risk no more than 1-2% per trade.")
 
 
-def send(text):
+def send(text, reply_to=None):
     if DRY or not TOKEN:
         print("DRY:", text.replace("\n", " | "))
         return -1
-    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": text}, timeout=15)
+    data = {"chat_id": CHAT_ID, "text": text}
+    if reply_to and reply_to > 0:
+        data["reply_to_message_id"] = reply_to
+        data["allow_sending_without_reply"] = True
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=15)
     if not r.ok:
         print("Telegram error:", r.text)
         return None
@@ -375,9 +378,65 @@ def htf_bias(symbol, tf, cache):
     return 0
 
 
+# ---------------------------------------------------------------- trade tracking
+MAX_OPEN_HOURS = {"5M": 12, "15M": 24, "30M": 48, "1H": 72, "4H": 168}
+
+
+def track_open(state):
+    """Check every open signal on 5M candles and reply in the group when a TP or the stop is hit."""
+    still = []
+    for t in state.get("_open", []):
+        try:
+            df = tv.get_bars(SYMBOLS[t["pair"]], "5M", 300)
+        except Exception as e:
+            print("track", t["pair"], "error", e)
+            still.append(t)
+            continue
+        if df.empty:
+            still.append(t)
+            continue
+        start = pd.Timestamp(t["opened"])
+        bars = df[df.index >= start]          # candles that opened after the signal was posted
+        k = 1 if t["side"] == "BUY" else -1
+        d, tag = dec(t["pair"]), ("\u26A1 SCALP " if t["tf"] in SCALP_TFS else "")
+        done = False
+        for _, b in bars.iterrows():
+            worst, best = (b.Low, b.High) if k == 1 else (b.High, b.Low)
+            if (worst - t["sl"]) * k <= 0:        # stop checked first if both hit in one candle
+                hits = t["hits"]
+                if hits:
+                    msg = (f"\U0001F6D1 {tag}{t['pair']} {t['side']} ({t['tf']}) stopped out at {t['sl']:.{d}f} "
+                           f"after {hits[-1]}. Trade closed.")
+                else:
+                    msg = f"\u274C {tag}{t['pair']} {t['side']} ({t['tf']}) STOP LOSS hit at {t['sl']:.{d}f}. Trade closed."
+                send(msg, t["msg"]); print("tracked", msg)
+                done = True
+                break
+            for name in ("TP1", "TP2", "TP3"):
+                lvl = t[name.lower()]
+                if name not in t["hits"] and (best - lvl) * k >= 0:
+                    t["hits"].append(name)
+                    extra = " Trade closed, full target reached." if name == "TP3" else ""
+                    msg = f"\u2705 {tag}{t['pair']} {t['side']} ({t['tf']}) {name} hit at {lvl:.{d}f}.{extra}"
+                    send(msg, t["msg"]); print("tracked", msg)
+            if "TP3" in t["hits"]:
+                done = True
+                break
+        if not done and len(bars):
+            t["opened"] = str(bars.index[-1])   # resume from the last checked candle (re-checked next scan)
+        age = pd.Timestamp.now(tz="UTC") - pd.Timestamp(t["posted"])
+        if not done and age > pd.Timedelta(hours=MAX_OPEN_HOURS.get(t["tf"], 72)):
+            print("track", t["pair"], t["tf"], "expired without TP/SL")
+            done = True
+        if not done:
+            still.append(t)
+    state["_open"] = still
+
+
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
     news = load_news()
+    track_open(state)
     sent = 0
     for pair, sym in SYMBOLS.items():
         blocked = news_block(pair, news)
@@ -422,6 +481,11 @@ def main():
             mid = send(fmt(pair, tf, s))
             if mid:
                 state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"], "msg": mid}
+                now = pd.Timestamp.now(tz="UTC")
+                state.setdefault("_open", []).append({
+                    "pair": pair, "tf": tf, "side": s["side"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
+                    "tp3": s["tp3"], "msg": mid, "hits": [], "posted": str(now),
+                    "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
                 sent += 1
                 print("sent", pair, tf, s["side"], s["agree"])
     json.dump(state, open(STATE_FILE, "w"))
