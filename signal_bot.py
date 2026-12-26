@@ -338,13 +338,13 @@ def dec(p):
 def fmt(pair, tf, s):
     d = dec(pair)
     em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
-    conf = "\n".join(f"  \u2022 {a}" for a in s["agree"])
     tag = "\u26A1 SCALP " if tf in SCALP_TFS else ""
-    return (f"{em} {tag}{pair} {s['side']} ({tf})\n\n"
-            f"Entry (live): {s['entry']:.{d}f}\nStop loss: {s['sl']:.{d}f}\n"
+    return (f"{em} {tag}{pair} {s['side']} NOW ({tf})\n\n"
+            f"Entry: {s['entry']:.{d}f}\n"
+            f"SL: {s['sl']:.{d}f}\n\n"
             f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
-            f"Confluence {s['score']}/{len(STRATEGIES)}:\n{conf}\n\n"
-            "Not financial advice. Risk no more than 1-2% per trade.")
+            "Move SL to entry after TP1.\n"
+            "Risk 1-2% per trade. Not financial advice.")
 
 
 def send(text, reply_to=None):
@@ -402,11 +402,12 @@ def track_open(state):
         done = False
         for _, b in bars.iterrows():
             worst, best = (b.Low, b.High) if k == 1 else (b.High, b.Low)
-            if (worst - t["sl"]) * k <= 0:        # stop checked first if both hit in one candle
-                hits = t["hits"]
+            hits = t["hits"]
+            stop = t["entry"] if hits and "entry" in t else t["sl"]   # SL moves to entry after TP1
+            if (worst - stop) * k <= 0:        # stop checked first if both hit in one candle
                 if hits:
-                    msg = (f"\U0001F6D1 {tag}{t['pair']} {t['side']} ({t['tf']}) stopped out at {t['sl']:.{d}f} "
-                           f"after {hits[-1]}. Trade closed.")
+                    msg = (f"\u2696\uFE0F {tag}{t['pair']} {t['side']} ({t['tf']}) closed at entry {stop:.{d}f} "
+                           f"after {hits[-1]}. Profit secured, trade closed.")
                 else:
                     msg = f"\u274C {tag}{t['pair']} {t['side']} ({t['tf']}) STOP LOSS hit at {t['sl']:.{d}f}. Trade closed."
                 send(msg, t["msg"]); print("tracked", msg)
@@ -555,7 +556,7 @@ def main():
             state[key] = {"candle": s["candle"], "side": s["side"], "time": s["candle"], "msg": mid}
             now = pd.Timestamp.now(tz="UTC")
             state.setdefault("_open", []).append({
-                "pair": pair, "tf": tf, "side": s["side"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
+                "pair": pair, "tf": tf, "side": s["side"], "entry": s["entry"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
                 "tp3": s["tp3"], "msg": mid, "hits": [], "posted": str(now),
                 "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
             daily["count"] += 1
