@@ -12,7 +12,8 @@ Gold scalp alerts (private DM to Dan) - top-down, multi-strategy, multi-timefram
    A setup needs MIN_VOTES (5) agreeing with the bias and more than oppose.
 3. Confirmation on the next lower TF (30M->15M, 15M->5M, 5M->1M).
 4. Filters: London/New York session, high-impact USD news (30 min), spread-free.
-5. Alert: entry, structure SL (capped 0.6-1.5 ATR), TP1 1R, TP2 2R, TP3 3R,
+5. Follow-up: every TP1/TP2/TP3, stop loss or breakeven exit is sent as a reply to the alert.
+6. Alert: entry, structure SL (capped 0.6-1.5 ATR), TP1 1R, TP2 2R, TP3 3R,
    and the strategies that agreed.
 
 Data: TradingView OANDA:XAUUSD. Env: TELEGRAM_BOT_TOKEN, TELEGRAM_PRIVATE_CHAT_ID.
@@ -234,11 +235,57 @@ def levels(df, side, entry):
 
 
 # ---------------------------------------------------------------- telegram
-def send(text):
-    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": text}, timeout=15)
+def send(text, reply_to=None):
+    data = {"chat_id": CHAT_ID, "text": text}
+    if reply_to:
+        data["reply_to_message_id"] = reply_to
+        data["allow_sending_without_reply"] = True
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=15)
     print("telegram:", r.status_code, r.text[:200])
-    return r.ok
+    if not r.ok:
+        return None
+    return r.json()["result"]["message_id"]
+
+
+# ---------------------------------------------------------------- trade follow-up (TP / SL / breakeven)
+def manage_trades(st, m1):
+    """Walk 1M candles since the last check for each open alert and report every TP / SL hit."""
+    still = []
+    for t in st.get("trades", []):
+        side, entry = t["side"], t["entry"]
+        word = "BUY" if side == 1 else "SELL"
+        bars = m1[m1.index > pd.Timestamp(t["checked"])]
+        done = False
+        for ts, r in bars.iterrows():
+            stop = entry if t["hit"] >= 1 else t["sl"]
+            if (side == 1 and r.Low <= stop) or (side == -1 and r.High >= stop):
+                if t["hit"] >= 1:
+                    msg = (f"GOLD {word} closed at breakeven ({stop:.2f}) after TP{t['hit']}. "
+                           "If you took partials at TP, that's banked; the rest closes flat.")
+                else:
+                    msg = f"GOLD {word} STOP LOSS hit at {stop:.2f}. Result: -1R."
+                send(msg, t.get("msg_id"))
+                done = True
+                break
+            while t["hit"] < 3 and ((side == 1 and r.High >= t["tps"][t["hit"]]) or
+                                    (side == -1 and r.Low <= t["tps"][t["hit"]])):
+                t["hit"] += 1
+                n = t["hit"]
+                extra = " Move SL to entry now." if n == 1 else (" Trail SL to TP1." if n == 2 else " Trade complete.")
+                send(f"GOLD {word} TP{n} hit at {t['tps'][n - 1]:.2f} (+{n}R).{extra}", t.get("msg_id"))
+            if t["hit"] == 3:
+                done = True
+                break
+            t["checked"] = str(ts)
+        if not done and len(bars):
+            t["checked"] = str(bars.index[-1])
+        if not done and pd.Timestamp(t["checked"]) - pd.Timestamp(t["opened"]) > pd.Timedelta(hours=24):
+            send(f"GOLD {word} from {t['entry']:.2f} still open after 24h with no SL/TP hit. "
+                 f"I'm no longer tracking it; manage it by hand.", t.get("msg_id"))
+            done = True
+        if not done:
+            still.append(t)
+    st["trades"] = still
 
 
 def load_state():
@@ -250,6 +297,12 @@ def load_state():
 
 def main():
     now = pd.Timestamp(datetime.now(timezone.utc))
+    st = load_state()
+    if st.get("trades"):
+        raw = tv.get_bars(SYMBOL, "1M", n=600)
+        if not raw.empty:
+            manage_trades(st, closed(raw, "1M", now))
+            json.dump(st, open(STATE, "w"))
     if not in_session(now):
         print("outside session", now.isoformat())
         return
@@ -269,7 +322,6 @@ def main():
         return
     b4, b1, hits = evaluate(data, now)
     print(now.isoformat(), "bias 4H", b4, "1H", b1, "hits", [(h["tf"], len(h["agree"])) for h in hits])
-    st = load_state()
     fresh = [h for h in hits if st.get(h["tf"]) != h["bar"]]
     if not fresh:
         return
@@ -292,9 +344,13 @@ def main():
         f"Confluence {len(best['agree'])}/{len(STRATEGIES)}: {', '.join(best['agree'])}\n"
         f"Time: {now.tz_convert('Africa/Nairobi'):%H:%M} Nairobi. Risk 1% max."
     )
-    if send(text):
+    mid = send(text)
+    if mid:
         for h in fresh:
             st[h["tf"]] = h["bar"]
+        st.setdefault("trades", []).append({
+            "side": side, "entry": entry, "sl": sl, "tps": tps, "hit": 0, "msg_id": mid,
+            "opened": str(data["1M"].index[-1]), "checked": str(data["1M"].index[-1])})
         json.dump(st, open(STATE, "w"))
 
 
