@@ -671,9 +671,9 @@ def usd_lean(pair, k):
 
 
 def market_window_ok(pair, now_eat):
-    """Skip thin, gappy hours where spreads blow out. BTC trades 24/7."""
+    """Skip thin, gappy hours where spreads blow out. BTC only on weekends (Dan's rule, 2026-12-28)."""
     if pair == "BTCUSD":
-        return None
+        return None if now_eat.weekday() >= 5 else "weekday (BTC signals are weekends only)"
     wd, hm = now_eat.weekday(), now_eat.hour + now_eat.minute / 60
     if wd == 0 and hm < 3:
         return "Monday open (gaps and wide spreads)"
