@@ -10,7 +10,10 @@ A signal is posted only when:
 Strategies: Trend, Indicators (EMA cross/RSI/MACD), Support & Resistance, Breakout & Retest,
 Liquidity Sweep Reversal, Fair Value Gap, Order Block, SMC structure (BOS/CHoCH), CRT,
 Price Action (engulfing/pin bar), Chart Patterns (double top/bottom), ICT (premium/discount + killzone).
-Fundamentals: ForexFactory high-impact calendar used as a news filter.
+Fundamentals: TradingView high-impact calendar used as a news filter.
+Pro filters: ADX trend strength, no chasing (EMA21 stretch, RSI), stop clears spread, room to TP1
+(no higher-timeframe level in the way), daily range not used up, max 2 trades on one USD direction,
+no entries at Monday open, late Friday or rollover.
 """
 import os, json, datetime as dt
 import requests
@@ -75,6 +78,11 @@ def add_indicators(df):
     pc = c.shift()
     tr = pd.concat([df.High - df.Low, (df.High - pc).abs(), (df.Low - pc).abs()], axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    up, dn = df.High.diff(), -df.Low.diff()
+    pdm = up.where((up > dn) & (up > 0), 0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    ndm = dn.where((dn > up) & (dn > 0), 0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    pdi, ndi = 100 * pdm / df["atr"], 100 * ndm / df["atr"]
+    df["adx"] = (100 * (pdi - ndi).abs() / (pdi + ndi).replace(0, np.nan)).ewm(alpha=1 / 14, adjust=False).mean()
     return df
 
 
@@ -648,6 +656,67 @@ def cached_news(state):
     return [(dt.datetime.fromisoformat(t), cur, title) for t, cur, title in c.get("ev", [])]
 
 
+# ---------------------------------------------------------------- professional trade filters
+MIN_ADX = 20              # below this the market is ranging: trend signals get chopped up
+MAX_STRETCH_ATR = 1.5     # don't chase: entry must be within 1.5 ATR of the 21 EMA
+MIN_STOP_PIPS = {"XAUUSD": 20, "BTCUSD": 100}   # stop must clear the spread (FX default 5 pips)
+MAX_USD_EXPOSURE = 2      # max open trades leaning the same way on the US dollar
+
+
+def usd_lean(pair, k):
+    """+1 if the trade is long USD, -1 if short USD (BTC excluded: it trades on its own drivers)."""
+    if pair == "BTCUSD":
+        return 0
+    return k if pair.startswith("USD") else -k
+
+
+def market_window_ok(pair, now_eat):
+    """Skip thin, gappy hours where spreads blow out. BTC trades 24/7."""
+    if pair == "BTCUSD":
+        return None
+    wd, hm = now_eat.weekday(), now_eat.hour + now_eat.minute / 60
+    if wd == 0 and hm < 3:
+        return "Monday open (gaps and wide spreads)"
+    if wd == 4 and hm >= 21:
+        return "late Friday (weekend gap risk)"
+    if 23.75 <= hm or hm < 1.25 or 2.75 <= hm < 3.5:
+        return "rollover (wide spreads)"
+    return None
+
+
+def pro_checks(pair, tf, df, s, k, hdf):
+    """What a seasoned trader checks before pulling the trigger. Returns a reason to skip, or None."""
+    x = df.iloc[-1]
+    atr = float(x.atr)
+    if float(x.adx) < MIN_ADX:
+        return f"ranging market (ADX {x.adx:.0f})"
+    if abs(s["entry"] - float(x.ema21)) > MAX_STRETCH_ATR * atr:
+        return "overextended from the 21 EMA, would be chasing"
+    if (k > 0 and x.rsi > 75) or (k < 0 and x.rsi < 25):
+        return f"RSI exhausted ({x.rsi:.0f})"
+    pip = pip_size(pair)
+    if abs(s["entry"] - s["sl"]) / pip < MIN_STOP_PIPS.get(pair, 5):
+        return "stop too tight for the spread"
+    # room to run: no higher-timeframe swing level standing between entry and TP1
+    if hdf is not None and not hdf.empty and len(hdf) > 30:
+        hs = hdf.iloc[-60:-1]
+        sw = swings(hs)
+        levels = [p for _, p in sw[0 if k > 0 else 1]] if isinstance(sw, tuple) else []
+        blocking = [p for p in levels if (s["entry"] < p < s["tp1"] if k > 0 else s["tp1"] < p < s["entry"])]
+        if blocking:
+            return "higher-timeframe level in the way of TP1"
+    # today's move already spent: day range beyond 1.3x the average daily range
+    day = df[df.index >= df.index[-1].normalize()]
+    if len(day) > 3 and hdf is not None and len(hdf):
+        rng = float(day.High.max() - day.Low.min())
+        if tf in ("5M", "15M", "30M", "1H"):
+            d_atr = atr * (1440 / TF_MIN[tf]) ** 0.5
+            if rng > 1.3 * d_atr:
+                if (k > 0 and x.Close > day.Low.min() + 0.8 * rng) or (k < 0 and x.Close < day.High.max() - 0.8 * rng):
+                    return "daily range used up, late to the move"
+    return None
+
+
 def main():
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
     news = load_news()
@@ -673,6 +742,10 @@ def main():
             continue
         if any(t["pair"] == pair for t in state.get("_open", [])):
             continue                         # one running trade per pair at a time
+        win = market_window_ok(pair, now_eat)
+        if win:
+            print(pair, "skipped:", win)
+            continue
         blocked = news_block(pair, news)
         if blocked:
             print(pair, "skipped for news:", blocked)
@@ -710,6 +783,11 @@ def main():
                 print(pair, tf, "rejected: live price moved too far from the setup")
                 continue
             risk = abs(live - s["sl"])
+            s.update(entry=live, tp1=live + k * risk)
+            why = pro_checks(pair, tf, df, s, k, cache.get(HIGHER[tf]))
+            if why:
+                print(pair, tf, s["side"], "rejected:", why)
+                continue
             s.update(entry=live, tp1=live + k * risk, tp2=live + 2 * k * risk, tp3=live + 3 * k * risk)
             s["agree"] = s["agree"] + [f"{HIGHER[tf]} trend", "TradingView rating " + ("Buy" if k > 0 else "Sell")]
             key = f"{pair}_{tf}"
@@ -727,6 +805,11 @@ def main():
     sent, used = 0, set()
     for quality, pair, tf, s in candidates:
         if pair in used or daily["count"] >= pace_cap:
+            continue
+        lean = usd_lean(pair, 1 if s["side"] == "BUY" else -1)
+        same = sum(1 for t in state.get("_open", []) if lean and usd_lean(t["pair"], 1 if t["side"] == "BUY" else -1) == lean)
+        if same >= MAX_USD_EXPOSURE:
+            print(pair, tf, s["side"], "rejected: already", same, "trades on the same USD direction")
             continue
         mid = send(fmt(pair, tf, s))
         if mid:
