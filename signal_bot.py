@@ -432,13 +432,11 @@ def dec(p):
 def fmt(pair, tf, s):
     d = dec(pair)
     em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
-    tag = "\u26A1 SCALP " if tf in SCALP_TFS else ""
-    return (f"{em} {tag}{pair} {s['side']} NOW ({tf})\n\n"
+    return (f"{em} {pair} {s['side']}\n\n"
             f"Entry: {s['entry']:.{d}f}\n"
             f"SL: {s['sl']:.{d}f}\n\n"
             f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
-            "Move SL to entry after TP1.\n"
-            "Risk 1-2% per trade. Not financial advice.")
+            "Risk 2% of trade")
 
 
 def send(text, reply_to=None):
@@ -620,10 +618,10 @@ def track_open(state):
 
 
 # ---------------------------------------------------------------- quality and daily limits
-DAILY_MAX = 10            # signals per day (EAT day)
-PER_PAIR_MAX = 2          # signals per pair per day
-DAY_MIN_SCORE = 4         # day-trade signals need 4+ of 12 strategies
-SCALP_MIN_SCORE = 5       # scalps need 5+
+DAILY_MAX = 3             # signals per day (EAT day)
+PER_PAIR_MAX = 1          # signals per pair per day
+DAY_MIN_SCORE = 6         # day-trade signals need 4+ of 12 strategies
+SCALP_MIN_SCORE = 7       # scalps need 5+
 TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
 EAT = dt.timezone(dt.timedelta(hours=3))
 
@@ -770,12 +768,12 @@ def main():
                 print(pair, tf, "error", e)
                 continue
             k = 1 if s["side"] == "BUY" else -1
-            if bias == -k:                   # block only a clearly opposite higher-TF trend; neutral is allowed
+            if bias != k:                    # A+ only: higher TF must agree (2026-12-28)
                 print(pair, tf, s["side"], "rejected: higher timeframe disagrees")
                 continue
             rt = ratings.get(sym, {})
             r_tf, r_h = rt.get(tf), rt.get(HIGHER[tf])
-            if r_h is None or r_h * k < 0 or (r_tf is not None and r_tf * k < -0.1):   # block only when ratings lean against (loosened 2026-12-28)
+            if r_tf is None or r_h is None or r_tf * k < 0.1 or r_h * k < 0.1:
                 print(pair, tf, s["side"], "rejected: TradingView rating disagrees", r_tf, r_h)
                 continue
             if (live - s["sl"]) * k <= 0 or (live - s["sl"]) * k < 0.5 * abs(s["entry"] - s["sl"]) \

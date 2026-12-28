@@ -41,7 +41,8 @@ STATE = "gold_alerts_state.json"
 
 MIN = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
 ENTRY_TFS = [("30M", "15M"), ("15M", "5M"), ("5M", "1M")]   # (entry, confirm)
-MIN_VOTES = 4
+MIN_VOTES = 6
+DAILY_MAX = 2   # A+ gold alerts per day (2026-12-28)
 START_H, END_H, FRI_CUT = 4, 19, 18     # UTC (start 07:00 EAT, loosened 2026-12-28)
 
 
@@ -333,6 +334,11 @@ def main():
     b4, b1, hits = evaluate(data, now)
     print(now.isoformat(), "bias 4H", b4, "1H", b1, "hits", [(h["tf"], len(h["agree"])) for h in hits])
     fresh = [h for h in hits if st.get(h["tf"]) != h["bar"]]
+    day = str(now.tz_convert("Africa/Nairobi").date())
+    if st.get("day") != day:
+        st["day"], st["day_count"] = day, 0
+    if st["day_count"] >= DAILY_MAX:
+        return
     if not fresh:
         return
     best = max(fresh, key=lambda h: (MIN[h["tf"]], len(h["agree"])))
@@ -343,19 +349,15 @@ def main():
     trend = "up" if side == 1 else "down"
     also = [h["tf"] for h in fresh if h is not best]
     text = (
-        f"GOLD SCALP {word} (XAUUSDm)\n"
-        f"Bias: 4H + 1H {trend}trend\n"
-        f"Entry TF: {best['tf']}, confirmed on {best['ctf']}" + (f" (also {', '.join(also)})" if also else "") + "\n"
-        f"Entry: {entry:.2f} (market now)\n"
-        f"SL: {sl:.2f}\n"
-        f"TP1: {tps[0]:.2f}  (1R, move SL to entry)\n"
-        f"TP2: {tps[1]:.2f}  (2R)\n"
-        f"TP3: {tps[2]:.2f}  (3R)\n"
-        f"Confluence {len(best['agree'])}/{len(STRATEGIES)}: {', '.join(best['agree'])}\n"
-        f"Time: {now.tz_convert('Africa/Nairobi'):%H:%M} Nairobi. Risk 1% max."
+        f"{'\U0001F7E2' if side == 1 else '\U0001F534'} XAUUSD {word}\n\n"
+        f"Entry: {entry:.2f}\n"
+        f"SL: {sl:.2f}\n\n"
+        f"TP1: {tps[0]:.2f}\nTP2: {tps[1]:.2f}\nTP3: {tps[2]:.2f}\n\n"
+        "Risk 2% of trade"
     )
     mid = send(text)
     if mid:
+        st["day_count"] = st.get("day_count", 0) + 1
         for h in fresh:
             st[h["tf"]] = h["bar"]
         st.setdefault("trades", []).append({
