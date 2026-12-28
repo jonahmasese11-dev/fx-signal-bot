@@ -23,6 +23,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: "-1002390188490"
+          TELEGRAM_PRIVATE_CHAT_ID: "7803866279"
         run: |
           git config user.name "fx-signal-bot"
           git config user.email "actions@github.com"
@@ -31,7 +32,8 @@ jobs:
             echo "=== scan $(date -u +%FT%TZ) ==="
             git pull -q --rebase origin main || true   # pick up code changes without restarting
             python signal_bot.py || echo "scan error, continuing"
-            git add sent_signals.json
+            python gold_alerts.py || echo "gold alert error, continuing"
+            git add sent_signals.json gold_alerts_state.json
             if ! git diff --cached --quiet; then
               git commit -q -m "Update sent signals"
               git pull -q --rebase origin main || true

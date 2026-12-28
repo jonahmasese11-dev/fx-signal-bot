@@ -1,7 +1,6 @@
 name: Gold scalp alerts (private)
 on:
-  schedule:
-    - cron: "*/30 * * * *"
+  # gold alerts now run inside the Forex signal scan loop (scan.yml); this stays for manual runs only
   workflow_dispatch:
 permissions:
   contents: write
