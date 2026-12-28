@@ -508,15 +508,25 @@ def record_close(state, t, outcome, exit_price=None):
     state["_closed"] = state["_closed"][-500:]
 
 
+def honest(r):
+    """A trade that only reached TP1/TP2 then came back to entry closed flat: count it as breakeven, $0."""
+    if r["result"] in ("TP1", "TP2"):
+        return dict(r, result=f"BE after {r['result']}", pips=0.0, usd=0.0)
+    return r
+
+
 def results_text(rows, title):
+    rows = [honest(r) for r in rows]
     if not rows:
         return f"\U0001F4CA {title}\n\nTrades closed: 0\nNo trades closed in this period."
     tps = [r for r in rows if r["result"].startswith("TP")]
+    bes = [r for r in rows if r["result"].startswith("BE")]
     sls = [r for r in rows if r["result"] == "SL"]
     mk = [r for r in rows if r["result"] == "Market"]
     pips = sum(r["pips"] for r in rows)
     usd = sum(r["usd"] for r in rows)
-    win = len(tps) / len(rows) * 100 if rows else 0
+    dec_n = sum(r["usd"] != 0 for r in rows)
+    win = sum(r["usd"] > 0 for r in rows) / dec_n * 100 if dec_n else 0
     lines = []
     for r in rows:
         em = "\u2705" if r["usd"] > 0 else "\u274C" if r["usd"] < 0 else "\u2696\uFE0F"
@@ -527,12 +537,12 @@ def results_text(rows, title):
     net = f"{'+' if usd >= 0 else '-'}${abs(usd):.2f}"
     dot = "\U0001F7E2" if usd >= 0 else "\U0001F534"
     return (f"\U0001F4CA {title}\n\n" + "\n".join(lines) + "\n\n"
-            f"Trades closed: {len(rows)}  |  Wins: {sum(r['usd'] > 0 for r in rows)}  |  Losses: {sum(r['usd'] < 0 for r in rows)}\nTP hits: {len(tps)}  |  Stop losses: {len(sls)}"
+            f"Trades closed: {len(rows)}  |  Wins: {sum(r['usd'] > 0 for r in rows)}  |  Losses: {sum(r['usd'] < 0 for r in rows)}  |  Breakeven: {len(bes)}\nFull TP3: {len(tps)}  |  Stop losses: {len(sls)}"
             + (f"  |  Closed at market: {len(mk)}" if mk else "") + "\n"
-            f"Win rate: {win:.0f}%\n"
+            f"Win rate: {win:.0f}% of decided trades (breakevens left out)\n"
             f"Net pips: {pips:+.1f}\n"
             f"Net result (0.01 lot): {dot} {net} ({'PROFIT' if usd > 0 else 'LOSS' if usd < 0 else 'FLAT'})\n\n"
-            "Counted at the highest TP reached per trade.")
+            "Breakeven = TP1/TP2 reached, then SL at entry was hit ($0).")
 
 
 def gold_closed():
@@ -543,6 +553,17 @@ def gold_closed():
         return r.json().get("closed", []) if r.ok else []
     except Exception as e:
         print("gold results error", e)
+        return []
+
+
+def manual_closed():
+    """Hand-checked results backfilled into manual_results.json (e.g. gold alerts closed before logging existed)."""
+    try:
+        r = requests.get("https://raw.githubusercontent.com/jonahmasese11-dev/fx-signal-bot/main/manual_results.json",
+                         timeout=20)
+        return r.json() if r.ok else []
+    except Exception as e:
+        print("manual results error", e)
         return []
 
 
@@ -559,7 +580,7 @@ def reports(state):
     due_monthly = now.day == 1 and now.hour >= 10 and rep.get("monthly") != prev_month.strftime("%Y-%m")
     if not (due_daily or due_weekly or due_monthly):
         return
-    raw = state.get("_closed", []) + gold_closed()
+    raw = state.get("_closed", []) + gold_closed() + manual_closed()
     closed = [dict(r, t=dt.datetime.fromisoformat(r["closed"]).astimezone(EAT)) for r in raw]
     if due_daily:
         rows = [r for r in closed if r["t"].strftime("%Y-%m-%d") == day]
