@@ -439,11 +439,14 @@ def fmt(pair, tf, s):
             "Risk 2% of trade")
 
 
-def send(text, reply_to=None):
+REPORT_CHAT_ID = os.environ.get("TELEGRAM_REPORT_CHAT_ID", "7803866279")   # Dan's DM: results reports only
+
+
+def send(text, reply_to=None, chat=None):
     if DRY or not TOKEN:
         print("DRY:", text.replace("\n", " | "))
         return -1
-    data = {"chat_id": CHAT_ID, "text": text}
+    data = {"chat_id": chat or CHAT_ID, "text": text}
     if reply_to and reply_to > 0:
         data["reply_to_message_id"] = reply_to
         data["allow_sending_without_reply"] = True
@@ -584,16 +587,16 @@ def reports(state):
     closed = [dict(r, t=dt.datetime.fromisoformat(r["closed"]).astimezone(EAT)) for r in raw]
     if due_daily:
         rows = [r for r in closed if r["t"].strftime("%Y-%m-%d") == day]
-        send(results_text(rows, f"DAILY RESULTS, {now.strftime('%a %d %b %Y')}"))
+        send(results_text(rows, f"DAILY RESULTS, {now.strftime('%a %d %b %Y')}"), chat=REPORT_CHAT_ID)
         rep["daily"] = day
     if due_weekly:
         start = now - dt.timedelta(days=7)
         rows = [r for r in closed if r["t"] >= start]
-        send(results_text(rows, f"WEEKLY RESULTS, {start.strftime('%d %b')} to {now.strftime('%d %b %Y')}"))
+        send(results_text(rows, f"WEEKLY RESULTS, {start.strftime('%d %b')} to {now.strftime('%d %b %Y')}"), chat=REPORT_CHAT_ID)
         rep["weekly"] = week
     if due_monthly:
         rows = [r for r in closed if prev_month <= r["t"] < month_start]
-        send(results_text(rows, f"MONTHLY RESULTS, {prev_month.strftime('%B %Y')}"))
+        send(results_text(rows, f"MONTHLY RESULTS, {prev_month.strftime('%B %Y')}"), chat=REPORT_CHAT_ID)
         rep["monthly"] = prev_month.strftime("%Y-%m")
 
 
