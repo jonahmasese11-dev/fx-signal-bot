@@ -29,6 +29,7 @@ jobs:
           END=$(( $(date +%s) + 340*60 ))
           while [ "$(date +%s)" -lt "$END" ]; do
             echo "=== scan $(date -u +%FT%TZ) ==="
+            git pull -q --rebase origin main || true   # pick up code changes without restarting
             python signal_bot.py || echo "scan error, continuing"
             git add sent_signals.json
             if ! git diff --cached --quiet; then
