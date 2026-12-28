@@ -770,12 +770,12 @@ def main():
                 print(pair, tf, "error", e)
                 continue
             k = 1 if s["side"] == "BUY" else -1
-            if bias != k:
+            if bias == -k:                   # block only a clearly opposite higher-TF trend; neutral is allowed
                 print(pair, tf, s["side"], "rejected: higher timeframe disagrees")
                 continue
             rt = ratings.get(sym, {})
             r_tf, r_h = rt.get(tf), rt.get(HIGHER[tf])
-            if r_tf is None or r_h is None or r_tf * k < 0.1 or r_h * k < 0.1:
+            if r_h is None or r_h * k < 0 or (r_tf is not None and r_tf * k < -0.1):   # block only when ratings lean against (loosened 2026-12-28)
                 print(pair, tf, s["side"], "rejected: TradingView rating disagrees", r_tf, r_h)
                 continue
             if (live - s["sl"]) * k <= 0 or (live - s["sl"]) * k < 0.5 * abs(s["entry"] - s["sl"]) \

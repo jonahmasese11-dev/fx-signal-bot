@@ -41,8 +41,8 @@ STATE = "gold_alerts_state.json"
 
 MIN = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
 ENTRY_TFS = [("30M", "15M"), ("15M", "5M"), ("5M", "1M")]   # (entry, confirm)
-MIN_VOTES = 5
-START_H, END_H, FRI_CUT = 7, 19, 18     # UTC
+MIN_VOTES = 4
+START_H, END_H, FRI_CUT = 4, 19, 18     # UTC (start 07:00 EAT, loosened 2026-12-28)
 
 
 # ---------------------------------------------------------------- data
