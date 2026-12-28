@@ -509,6 +509,8 @@ def record_close(state, t, outcome, exit_price=None):
 
 
 def results_text(rows, title):
+    if not rows:
+        return f"\U0001F4CA {title}\n\nTrades closed: 0\nNo trades closed in this period."
     tps = [r for r in rows if r["result"].startswith("TP")]
     sls = [r for r in rows if r["result"] == "SL"]
     mk = [r for r in rows if r["result"] == "Market"]
@@ -519,37 +521,59 @@ def results_text(rows, title):
     for r in rows:
         em = "\u2705" if r["usd"] > 0 else "\u274C" if r["usd"] < 0 else "\u2696\uFE0F"
         tag = " SCALP" if r["tf"] in SCALP_TFS else ""
-        lines.append(f"{em} {r['pair']} {r['side']}{tag} ({r['tf']}) {r['result']}: "
+        tf = "gold alert" if r["tf"] == "GOLD" else r["tf"]
+        lines.append(f"{em} {r['pair']} {r['side']}{tag} ({tf}) {r['result']}: "
                      f"{r['pips']:+g} pips, {'+' if r['usd'] >= 0 else '-'}${abs(r['usd']):.2f}")
     net = f"{'+' if usd >= 0 else '-'}${abs(usd):.2f}"
     dot = "\U0001F7E2" if usd >= 0 else "\U0001F534"
     return (f"\U0001F4CA {title}\n\n" + "\n".join(lines) + "\n\n"
-            f"Trades closed: {len(rows)}\nTP hits: {len(tps)}  |  Stop losses: {len(sls)}"
+            f"Trades closed: {len(rows)}  |  Wins: {sum(r['usd'] > 0 for r in rows)}  |  Losses: {sum(r['usd'] < 0 for r in rows)}\nTP hits: {len(tps)}  |  Stop losses: {len(sls)}"
             + (f"  |  Closed at market: {len(mk)}" if mk else "") + "\n"
             f"Win rate: {win:.0f}%\n"
             f"Net pips: {pips:+.1f}\n"
-            f"Net result (0.01 lot): {dot} {net}\n\n"
+            f"Net result (0.01 lot): {dot} {net} ({'PROFIT' if usd > 0 else 'LOSS' if usd < 0 else 'FLAT'})\n\n"
             "Counted at the highest TP reached per trade.")
 
 
+def gold_closed():
+    """Closed gold scalp alerts, from gold_alerts_state.json on GitHub (written by the other workflow)."""
+    try:
+        r = requests.get("https://raw.githubusercontent.com/jonahmasese11-dev/fx-signal-bot/main/gold_alerts_state.json",
+                         timeout=20)
+        return r.json().get("closed", []) if r.ok else []
+    except Exception as e:
+        print("gold results error", e)
+        return []
+
+
 def reports(state):
-    """Daily results at 23:50 EAT, weekly results on Saturday 10:00 EAT."""
+    """Results of all trades (signals + gold alerts): daily 22:05 EAT Mon-Fri, weekly Saturday 10:00, monthly on the 1st 10:00."""
     now = dt.datetime.now(EAT)
     rep = state.setdefault("_reports", {})
-    closed = [dict(r, t=dt.datetime.fromisoformat(r["closed"]).astimezone(EAT)) for r in state.get("_closed", [])]
     day = now.strftime("%Y-%m-%d")
-    if now.hour == 23 and now.minute >= 50 and rep.get("daily") != day:
-        rows = [r for r in closed if r["t"].strftime("%Y-%m-%d") == day]
-        if rows:
-            send(results_text(rows, f"DAILY RESULTS, {now.strftime('%a %d %b %Y')}"))
-        rep["daily"] = day
     week = now.strftime("%G-W%V")
-    if now.weekday() == 5 and now.hour >= 10 and rep.get("weekly") != week:
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prev_month = (month_start - dt.timedelta(days=1)).replace(day=1)
+    due_daily = now.weekday() < 5 and (now.hour, now.minute) >= (22, 5) and rep.get("daily") != day
+    due_weekly = now.weekday() == 5 and now.hour >= 10 and rep.get("weekly") != week
+    due_monthly = now.day == 1 and now.hour >= 10 and rep.get("monthly") != prev_month.strftime("%Y-%m")
+    if not (due_daily or due_weekly or due_monthly):
+        return
+    raw = state.get("_closed", []) + gold_closed()
+    closed = [dict(r, t=dt.datetime.fromisoformat(r["closed"]).astimezone(EAT)) for r in raw]
+    if due_daily:
+        rows = [r for r in closed if r["t"].strftime("%Y-%m-%d") == day]
+        send(results_text(rows, f"DAILY RESULTS, {now.strftime('%a %d %b %Y')}"))
+        rep["daily"] = day
+    if due_weekly:
         start = now - dt.timedelta(days=7)
         rows = [r for r in closed if r["t"] >= start]
-        if rows:
-            send(results_text(rows, f"WEEKLY RESULTS, {start.strftime('%d %b')} to {now.strftime('%d %b %Y')}"))
+        send(results_text(rows, f"WEEKLY RESULTS, {start.strftime('%d %b')} to {now.strftime('%d %b %Y')}"))
         rep["weekly"] = week
+    if due_monthly:
+        rows = [r for r in closed if prev_month <= r["t"] < month_start]
+        send(results_text(rows, f"MONTHLY RESULTS, {prev_month.strftime('%B %Y')}"))
+        rep["monthly"] = prev_month.strftime("%Y-%m")
 
 
 # ---------------------------------------------------------------- trade tracking

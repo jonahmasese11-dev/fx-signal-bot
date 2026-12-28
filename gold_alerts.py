@@ -259,6 +259,22 @@ def send(text, reply_to=None):
 
 
 # ---------------------------------------------------------------- trade follow-up (TP / SL / breakeven)
+def log_close(st, t, result):
+    """Closed gold alerts, read by signal_bot's daily/weekly/monthly results. Counted at the highest TP reached."""
+    side = t["side"]
+    if result.startswith("TP"):
+        move = abs(t["tps"][int(result[2]) - 1] - t["entry"])
+    elif result == "SL":
+        move = -abs(t["entry"] - t["sl"])
+    else:
+        move = 0.0
+    st.setdefault("closed", []).append({
+        "pair": "XAUUSD", "tf": "GOLD", "side": "BUY" if side == 1 else "SELL", "result": result,
+        "pips": round(move / 0.1, 1), "usd": round(move, 2),   # 0.01 lot gold = 1 oz, $1 per $1 move
+        "closed": datetime.now(timezone.utc).isoformat()})
+    st["closed"] = st["closed"][-500:]
+
+
 def manage_trades(st, m1):
     """Walk 1M candles since the last check for each open alert and report every TP / SL hit."""
     still = []
@@ -276,6 +292,7 @@ def manage_trades(st, m1):
                 else:
                     msg = f"GOLD {word} STOP LOSS hit at {stop:.2f}. Result: -1R."
                 send(msg, t.get("msg_id"))
+                log_close(st, t, f"TP{t['hit']}" if t["hit"] else "SL")
                 done = True
                 break
             while t["hit"] < 3 and ((side == 1 and r.High >= t["tps"][t["hit"]]) or
@@ -285,6 +302,7 @@ def manage_trades(st, m1):
                 extra = " Move SL to entry now." if n == 1 else (" Trail SL to TP1." if n == 2 else " Trade complete.")
                 send(f"GOLD {word} TP{n} hit at {t['tps'][n - 1]:.2f} (+{n}R).{extra}", t.get("msg_id"))
             if t["hit"] == 3:
+                log_close(st, t, "TP3")
                 done = True
                 break
             t["checked"] = str(ts)
@@ -293,6 +311,7 @@ def manage_trades(st, m1):
         if not done and pd.Timestamp(t["checked"]) - pd.Timestamp(t["opened"]) > pd.Timedelta(hours=24):
             send(f"GOLD {word} from {t['entry']:.2f} still open after 24h with no SL/TP hit. "
                  f"I'm no longer tracking it; manage it by hand.", t.get("msg_id"))
+            log_close(st, t, f"TP{t['hit']}" if t["hit"] else "Expired")
             done = True
         if not done:
             still.append(t)
