@@ -674,8 +674,8 @@ def track_open(state):
 # ---------------------------------------------------------------- quality and daily limits
 DAILY_MAX = 3             # signals per day (EAT day)
 PER_PAIR_MAX = 1          # signals per pair per day
-DAY_MIN_SCORE = 6         # day-trade signals need 4+ of 12 strategies
-SCALP_MIN_SCORE = 7       # scalps need 5+
+DAY_MIN_SCORE = 5         # A+ relaxed to 5 (Dan, 2026-12-29)
+SCALP_MIN_SCORE = 5       # A+ relaxed to 5 (Dan, 2026-12-29)
 TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
 EAT = dt.timezone(dt.timedelta(hours=3))
 
