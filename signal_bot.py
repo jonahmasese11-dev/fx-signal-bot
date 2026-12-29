@@ -691,8 +691,8 @@ def track_open(state):
 
 
 # ---------------------------------------------------------------- quality and daily limits
-DAILY_MAX = 3             # signals per day (EAT day)
-PER_PAIR_MAX = 1          # signals per pair per day
+DAILY_MAX = 10            # signals per day (EAT day), Dan 2026-12-29: 3 to 10
+PER_PAIR_MAX = 2          # signals per pair per day
 DAY_MIN_SCORE = 2         # Dan: FX 2+ votes (2026-12-29)
 SCALP_MIN_SCORE = 2       # Dan: FX 2+ votes (2026-12-29)
 TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
