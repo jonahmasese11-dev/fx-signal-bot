@@ -27,7 +27,7 @@ DRY = bool(os.environ.get("DRY"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "sent_signals.json")
 
-MIN_CONFLUENCE = 3        # strategies that must agree
+MIN_CONFLUENCE = 2        # strategies that must agree
 COOLDOWN_BARS = 6         # no repeat same-direction signal on a pair/timeframe within this many candles
 NEWS_BLOCK_MIN = 30       # minutes before/after high-impact news to stay quiet
 
@@ -382,6 +382,18 @@ def news_block(pair, news):
 
 
 # ---------------------------------------------------------------- signal engine
+REV_TRIGGERS = {"Liquidity Sweep", "CRT", "Chart Pattern", "Price Action"}
+
+
+def is_reversal(bulls, bears, need):
+    """Counter-trend entry (Dan, 2026-12-29): a structure break plus a sweep/CRT/pattern/price-action trigger."""
+    for k, side, other in ((1, bulls, bears), (-1, bears, bulls)):
+        if len(side) >= need and len(side) > len(other) and "SMC Structure (BOS)" in side \
+                and REV_TRIGGERS & set(side):
+            return k
+    return 0
+
+
 def evaluate(df, tf):
     if len(df) < 220:
         return None
@@ -398,13 +410,18 @@ def evaluate(df, tf):
     bulls = [n for n, v in votes.items() if v > 0]
     bears = [n for n, v in votes.items() if v < 0]
     x = df.iloc[-1]
-    need = MIN_CONFLUENCE + 1 if tf in SCALP_TFS else MIN_CONFLUENCE   # scalps need 4+ to cut noise
+    need = MIN_CONFLUENCE   # Dan: 2+ agreeing strategies (2026-12-29)
     if len(bulls) >= need and len(bulls) > len(bears) and x.Close > x.ema200:
         side, agree = "BUY", bulls
     elif len(bears) >= need and len(bears) > len(bulls) and x.Close < x.ema200:
         side, agree = "SELL", bears
+    elif is_reversal(bulls, bears, need) == 1:
+        side, agree = "BUY", bulls
+    elif is_reversal(bulls, bears, need) == -1:
+        side, agree = "SELL", bears
     else:
         return None
+    reversal = (side == "BUY") != (x.Close > x.ema200)
     atr, entry = float(x.atr), float(x.Close)
     if tf in SCALP_TFS:     # scalp: stop just beyond the last 5 candles, capped at 1.2 ATR
         recent = df.iloc[-5:]
@@ -422,6 +439,7 @@ def evaluate(df, tf):
     k = 1 if side == "BUY" else -1
     return {"side": side, "entry": entry, "sl": sl, "tp1": entry + k * risk, "tp2": entry + 2 * k * risk,
             "tp3": entry + 3 * k * risk, "agree": agree, "score": len(agree), "candle": str(df.index[-1]),
+            "reversal": reversal,
             "bar": len(df)}
 
 
@@ -432,7 +450,8 @@ def dec(p):
 def fmt(pair, tf, s):
     d = dec(pair)
     em = "\U0001F7E2" if s["side"] == "BUY" else "\U0001F534"
-    return (f"{em} {pair} {s['side']}\n\n"
+    tag = " (Reversal)" if s.get("reversal") else ""
+    return (f"{em} {pair} {s['side']}{tag}\n\n"
             f"Entry: {s['entry']:.{d}f}\n"
             f"SL: {s['sl']:.{d}f}\n\n"
             f"TP1: {s['tp1']:.{d}f}\nTP2: {s['tp2']:.{d}f}\nTP3: {s['tp3']:.{d}f}\n\n"
@@ -674,8 +693,8 @@ def track_open(state):
 # ---------------------------------------------------------------- quality and daily limits
 DAILY_MAX = 3             # signals per day (EAT day)
 PER_PAIR_MAX = 1          # signals per pair per day
-DAY_MIN_SCORE = 5         # A+ relaxed to 5 (Dan, 2026-12-29)
-SCALP_MIN_SCORE = 5       # A+ relaxed to 5 (Dan, 2026-12-29)
+DAY_MIN_SCORE = 2         # Dan: FX 2+ votes (2026-12-29)
+SCALP_MIN_SCORE = 2       # Dan: FX 2+ votes (2026-12-29)
 TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
 EAT = dt.timezone(dt.timedelta(hours=3))
 
@@ -740,11 +759,12 @@ def pro_checks(pair, tf, df, s, k, hdf):
     """What a seasoned trader checks before pulling the trigger. Returns a reason to skip, or None."""
     x = df.iloc[-1]
     atr = float(x.atr)
-    if float(x.adx) < MIN_ADX:
+    rev = s.get("reversal")
+    if not rev and float(x.adx) < MIN_ADX:
         return f"ranging market (ADX {x.adx:.0f})"
-    if abs(s["entry"] - float(x.ema21)) > MAX_STRETCH_ATR * atr:
+    if not rev and abs(s["entry"] - float(x.ema21)) > MAX_STRETCH_ATR * atr:
         return "overextended from the 21 EMA, would be chasing"
-    if (k > 0 and x.rsi > 75) or (k < 0 and x.rsi < 25):
+    if not rev and ((k > 0 and x.rsi > 75) or (k < 0 and x.rsi < 25)):
         return f"RSI exhausted ({x.rsi:.0f})"
     pip = pip_size(pair)
     if abs(s["entry"] - s["sl"]) / pip < MIN_STOP_PIPS.get(pair, 5):
@@ -822,12 +842,13 @@ def main():
                 print(pair, tf, "error", e)
                 continue
             k = 1 if s["side"] == "BUY" else -1
-            if bias != k:                    # A+ only: higher TF must agree (2026-12-28)
+            rev = s.get("reversal")
+            if bias != k and not rev:        # trend trades need the higher TF; reversals are marked as such
                 print(pair, tf, s["side"], "rejected: higher timeframe disagrees")
                 continue
             rt = ratings.get(sym, {})
             r_tf, r_h = rt.get(tf), rt.get(HIGHER[tf])
-            if r_tf is None or r_h is None or r_tf * k < 0.1 or r_h * k < 0.1:
+            if r_tf is None or r_tf * k < 0.1 or (not rev and (r_h is None or r_h * k < 0.1)):
                 print(pair, tf, s["side"], "rejected: TradingView rating disagrees", r_tf, r_h)
                 continue
             if (live - s["sl"]) * k <= 0 or (live - s["sl"]) * k < 0.5 * abs(s["entry"] - s["sl"]) \
@@ -841,7 +862,7 @@ def main():
                 print(pair, tf, s["side"], "rejected:", why)
                 continue
             s.update(entry=live, tp1=live + k * risk, tp2=live + 2 * k * risk, tp3=live + 3 * k * risk)
-            s["agree"] = s["agree"] + [f"{HIGHER[tf]} trend", "TradingView rating " + ("Buy" if k > 0 else "Sell")]
+            s["agree"] = s["agree"] + ([] if rev else [f"{HIGHER[tf]} trend"]) + ["TradingView rating " + ("Buy" if k > 0 else "Sell")]
             key = f"{pair}_{tf}"
             prev = state.get(key)
             if isinstance(prev, dict):
@@ -850,7 +871,7 @@ def main():
                 if prev.get("side") == s["side"] and \
                         (pd.Timestamp(s["candle"]) - pd.Timestamp(prev["time"])).total_seconds() < COOLDOWN_BARS * TIMEFRAMES[tf] * 60:
                     continue
-            quality = s["score"] + abs(r_tf) + abs(r_h) + (0.5 if tf not in SCALP_TFS else 0)
+            quality = s["score"] + abs(r_tf) + abs(r_h or 0) - (1 if rev else 0) + (0.5 if tf not in SCALP_TFS else 0)
             candidates.append((quality, pair, tf, s))
     # best setups first, one per pair, within today's budget
     candidates.sort(key=lambda c: -c[0])
@@ -871,7 +892,7 @@ def main():
             now = pd.Timestamp.now(tz="UTC")
             state.setdefault("_open", []).append({
                 "pair": pair, "tf": tf, "side": s["side"], "entry": s["entry"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
-                "tp3": s["tp3"], "msg": mid, "hits": [], "posted": str(now),
+                "tp3": s["tp3"], "msg": mid, "hits": [], "reversal": bool(s.get("reversal")), "posted": str(now),
                 "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
             daily["count"] += 1
             daily["pairs"][pair] = daily["pairs"].get(pair, 0) + 1

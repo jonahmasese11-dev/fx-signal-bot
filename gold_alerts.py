@@ -41,7 +41,7 @@ STATE = "gold_alerts_state.json"
 
 MIN = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240}
 ENTRY_TFS = [("30M", "15M"), ("15M", "5M"), ("5M", "1M")]   # (entry, confirm)
-MIN_VOTES = 5
+MIN_VOTES = 5   # Dan, 2026-12-29
 GREEN, RED = "\U0001F7E2", "\U0001F534"   # kept outside f-strings for Python 3.11
 DAILY_MAX = 2   # A+ gold alerts per day (2026-12-28)
 START_H, END_H, FRI_CUT = 4, 19, 18     # UTC (start 07:00 EAT, loosened 2026-12-28)
@@ -207,9 +207,7 @@ def confirm(df, side):
 
 def evaluate(data, upto):
     b4, b1 = bias(data["4H"]), bias(data["1H"])
-    if b4 == 0 or b4 != b1:
-        return b4, b1, []
-    side = b4
+    trend = b4 if b4 != 0 and b4 == b1 else 0
     piv = pivots(data["1H"], upto)
     hits = []
     for etf, ctf in ENTRY_TFS:
@@ -217,10 +215,16 @@ def evaluate(data, upto):
         if len(df) < 220:
             continue
         v = votes(df, etf, piv)
-        agree = [n for n, s in v.items() if s == side]
-        against = [n for n, s in v.items() if s == -side]
-        if len(agree) >= MIN_VOTES and len(agree) > len(against) and confirm(data[ctf], side):
-            hits.append({"tf": etf, "ctf": ctf, "side": side, "agree": agree,
+        for side in (1, -1):
+            agree = [n for n, s in v.items() if s == side]
+            against = [n for n, s in v.items() if s == -side]
+            if len(agree) < MIN_VOTES or len(agree) <= len(against) or not confirm(data[ctf], side):
+                continue
+            rev = side != trend
+            # counter-trend (Dan, 2026-12-29): needs a structure break plus a sweep/CRT/pattern/price-action trigger
+            if rev and not ("SMC Structure (BOS)" in agree and sb.REV_TRIGGERS & set(agree)):
+                continue
+            hits.append({"tf": etf, "ctf": ctf, "side": side, "agree": agree, "reversal": rev,
                          "bar": str(df.index[-1]), "df": df})
     return b4, b1, hits
 
@@ -361,7 +365,7 @@ def main():
         return
     if not fresh:
         return
-    best = max(fresh, key=lambda h: (MIN[h["tf"]], len(h["agree"])))
+    best = max(fresh, key=lambda h: (not h["reversal"], MIN[h["tf"]], len(h["agree"])))
     side = best["side"]
     entry = float(data["1M"].Close.iloc[-1])
     sl, tps = levels(best["df"], side, entry)
@@ -369,7 +373,7 @@ def main():
     trend = "up" if side == 1 else "down"
     also = [h["tf"] for h in fresh if h is not best]
     text = (
-        f"{GREEN if side == 1 else RED} XAUUSD {word}\n\n"
+        f"{GREEN if side == 1 else RED} XAUUSD {word}{' (Reversal)' if best['reversal'] else ''}\n\n"
         f"Entry: {entry:.2f}\n"
         f"SL: {sl:.2f}\n\n"
         f"TP1: {tps[0]:.2f}\nTP2: {tps[1]:.2f}\nTP3: {tps[2]:.2f}\n\n"
