@@ -597,14 +597,14 @@ def report_send(text):
 
 
 def reports(state):
-    """Results of all trades (signals + gold alerts): daily 22:05 EAT Mon-Fri, weekly Saturday 10:00, monthly on the 1st 10:00."""
+    """Results of all trades (signals + gold alerts): daily OFF (Dan 2026-12-30), weekly Saturday 10:00, monthly on the 1st 10:00."""
     now = dt.datetime.now(EAT)
     rep = state.setdefault("_reports", {})
     day = now.strftime("%Y-%m-%d")
     week = now.strftime("%G-W%V")
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     prev_month = (month_start - dt.timedelta(days=1)).replace(day=1)
-    due_daily = now.weekday() < 5 and (now.hour, now.minute) >= (22, 5) and rep.get("daily") != day
+    due_daily = False   # daily results switched off (Dan, 2026-12-30); weekly and monthly stay
     due_weekly = now.weekday() == 5 and now.hour >= 10 and rep.get("weekly") != week
     due_monthly = now.day == 1 and now.hour >= 10 and rep.get("monthly") != prev_month.strftime("%Y-%m")
     if not (due_daily or due_weekly or due_monthly):
