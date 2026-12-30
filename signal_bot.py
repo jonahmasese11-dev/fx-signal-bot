@@ -22,7 +22,7 @@ import pandas as pd
 import tv
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-1002390188490")
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "7803866279")   # Dan's private DM only (2026-12-30)
 DRY = bool(os.environ.get("DRY"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "sent_signals.json")
@@ -590,9 +590,8 @@ def manual_closed():
 
 
 def report_send(text):
-    """Results go to Dan's DM and to the group."""
+    """Results go to Dan's DM only (2026-12-30: nothing to the group)."""
     send(text, chat=REPORT_CHAT_ID)
-    send(text)
 
 
 def reports(state):

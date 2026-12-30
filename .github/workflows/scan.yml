@@ -22,7 +22,7 @@ jobs:
       - name: Scan every 5 minutes (loop inside one long run, since GitHub delays cron)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: "-1002390188490"
+          TELEGRAM_CHAT_ID: "7803866279"
           TELEGRAM_PRIVATE_CHAT_ID: "7803866279"
         run: |
           git config user.name "fx-signal-bot"
