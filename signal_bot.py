@@ -27,7 +27,7 @@ DRY = bool(os.environ.get("DRY"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "sent_signals.json")
 
-MIN_CONFLUENCE = 2        # strategies that must agree
+MIN_CONFLUENCE = 3        # A+ only (Dan, 2026-12-30)
 COOLDOWN_BARS = 6         # no repeat same-direction signal on a pair/timeframe within this many candles
 NEWS_BLOCK_MIN = 30       # minutes before/after high-impact news to stay quiet
 
@@ -692,10 +692,10 @@ def track_open(state):
 
 
 # ---------------------------------------------------------------- quality and daily limits
-DAILY_MAX = 10            # Dan: 3 to 10 signals a day (2026-12-29)
-PER_PAIR_MAX = 2          # up to 2 per pair per day (2026-12-29)
-DAY_MIN_SCORE = 2         # Dan: FX 2+ votes (2026-12-29)
-SCALP_MIN_SCORE = 2       # Dan: FX 2+ votes (2026-12-29)
+DAILY_MAX = 5             # ceiling; A+ only, no quota (Dan, 2026-12-30)
+PER_PAIR_MAX = 1          # A+ only (2026-12-30)
+DAY_MIN_SCORE = 6         # A+ only (Dan, 2026-12-30)
+SCALP_MIN_SCORE = 7       # A+ only (Dan, 2026-12-30)
 TV_RES = {"5M": "5", "15M": "15", "30M": "30", "1H": "60", "4H": "240", "1D": ""}
 EAT = dt.timezone(dt.timedelta(hours=3))
 
