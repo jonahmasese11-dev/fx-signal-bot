@@ -803,15 +803,13 @@ def main():
         daily = {"date": today, "count": 0, "pairs": {}}
     # pace the 10 across the day so they are not all used up in the morning
     pace_cap = min(DAILY_MAX, 2 + int((now_eat.hour + now_eat.minute / 60) * DAILY_MAX / 24))
-    if daily["count"] >= pace_cap:
-        print(f"daily budget: {daily['count']}/{DAILY_MAX} used (pace cap {pace_cap}), tracking only")
-        state["_daily"] = daily
-        json.dump(state, open(STATE_FILE, "w"))
-        return
+    capped = daily["count"] >= pace_cap     # gold (XAUUSD) has no cap (Dan, 2026-12-30)
+    if capped:
+        print(f"daily budget: {daily['count']}/{DAILY_MAX} used (pace cap {pace_cap}), gold only")
     ratings = tv_ratings(SYMBOLS.values())
     candidates = []
     for pair, sym in SYMBOLS.items():
-        if daily["pairs"].get(pair, 0) >= PER_PAIR_MAX:
+        if pair != "XAUUSD" and (capped or daily["pairs"].get(pair, 0) >= PER_PAIR_MAX):
             continue
         if any(t["pair"] == pair for t in state.get("_open", [])):
             continue                         # one running trade per pair at a time
@@ -878,7 +876,7 @@ def main():
     candidates.sort(key=lambda c: -c[0])
     sent, used = 0, set()
     for quality, pair, tf, s in candidates:
-        if pair in used or daily["count"] >= pace_cap:
+        if pair in used or (pair != "XAUUSD" and daily["count"] >= pace_cap):
             continue
         lean = usd_lean(pair, 1 if s["side"] == "BUY" else -1)
         same = sum(1 for t in state.get("_open", []) if lean and usd_lean(t["pair"], 1 if t["side"] == "BUY" else -1) == lean)
@@ -895,7 +893,8 @@ def main():
                 "pair": pair, "tf": tf, "side": s["side"], "entry": s["entry"], "sl": s["sl"], "tp1": s["tp1"], "tp2": s["tp2"],
                 "tp3": s["tp3"], "msg": mid, "hits": [], "reversal": bool(s.get("reversal")), "posted": str(now),
                 "opened": str(now.floor("5min") + pd.Timedelta(minutes=5))})
-            daily["count"] += 1
+            if pair != "XAUUSD":
+                daily["count"] += 1
             daily["pairs"][pair] = daily["pairs"].get(pair, 0) + 1
             sent += 1
             print("sent", pair, tf, s["side"], round(quality, 2), s["agree"])
