@@ -22,7 +22,7 @@ import pandas as pd
 import tv
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "7803866279")   # Dan's private DM only (2026-12-30)
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-1002390188490")   # World Business connect group (Dan, 2026-12-30)
 DRY = bool(os.environ.get("DRY"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "sent_signals.json")
@@ -458,7 +458,7 @@ def fmt(pair, tf, s):
             "Risk 2% of trade")
 
 
-REPORT_CHAT_ID = os.environ.get("TELEGRAM_REPORT_CHAT_ID", "7803866279")   # Dan's DM: results reports only
+REPORT_CHAT_ID = os.environ.get("TELEGRAM_REPORT_CHAT_ID", "7803866279")   # Dan's DM copy of results
 
 
 def send(text, reply_to=None, chat=None):
@@ -590,8 +590,10 @@ def manual_closed():
 
 
 def report_send(text):
-    """Results go to Dan's DM only (2026-12-30: nothing to the group)."""
-    send(text, chat=REPORT_CHAT_ID)
+    """Results and recaps go to the group and to Dan's DM (Dan, 2026-12-30)."""
+    send(text, chat=CHAT_ID)
+    if REPORT_CHAT_ID and REPORT_CHAT_ID != CHAT_ID:
+        send(text, chat=REPORT_CHAT_ID)
 
 
 def reports(state):
