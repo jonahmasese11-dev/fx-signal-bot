@@ -605,8 +605,8 @@ def reports(state):
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     prev_month = (month_start - dt.timedelta(days=1)).replace(day=1)
     due_daily = False   # daily results switched off (Dan, 2026-12-30); weekly and monthly stay
-    due_weekly = now.weekday() == 5 and now.hour >= 10 and rep.get("weekly") != week
-    due_monthly = now.day == 1 and now.hour >= 10 and rep.get("monthly") != prev_month.strftime("%Y-%m")
+    due_weekly = False   # all results reports off (Dan, 2026-12-30)
+    due_monthly = False  # all results reports off (Dan, 2026-12-30)
     if not (due_daily or due_weekly or due_monthly):
         return
     raw = state.get("_closed", []) + gold_closed() + manual_closed()
